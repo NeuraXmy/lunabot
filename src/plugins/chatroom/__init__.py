@@ -126,34 +126,44 @@ async def handle_get_client_data(cid, name):
 # 设置客户端数据
 @rpc_method(RPC_SERVICE, 'set_client_data')
 async def handle_set_client_data(cid, name, data):
+    if not data['opened_group'] and not data['cur_group_id']:
+        return True
     dump_json(data, f'data/chatroom/client_data/{name}.json')
     return True
 
 # 获取消息
 @rpc_method(RPC_SERVICE, 'get_msg')
 async def handle_get_msg(cid, group_id, msg_id):
-    bot = await aget_group_bot(group_id, raise_exc=True)
-    msg_obj = await get_msg_obj_by_bot(bot, msg_id)
-    return {
-        'msg_id': msg_obj['message_id'],
-        'time': msg_obj['time'],
-        'user_id': msg_obj['sender']['user_id'],
-        'nickname': msg_obj['sender']['nickname'],
-        'msg': msg_obj['message'],
-    }
+    try:
+        bot = await aget_group_bot(group_id, raise_exc=True)
+        msg_obj = await get_msg_obj_by_bot(bot, msg_id)
+        return {
+            'msg_id': msg_obj['message_id'],
+            'time': msg_obj['time'],
+            'user_id': msg_obj['sender']['user_id'],
+            'nickname': msg_obj['sender']['nickname'],
+            'msg': msg_obj['message'],
+        }
+    except Exception as e:
+        logger.warning(f"rpc获取消息失败: {get_exc_desc(e)}")
+        return None
 
 # 获取转发消息
 @rpc_method(RPC_SERVICE, 'get_forward_msg')
 async def handle_get_forward_msg(cid, group_id, forward_id):
-    bot = await aget_group_bot(group_id, raise_exc=True)
-    msgs = (await get_forward_msg(bot, forward_id))['messages']
-    return [{
-        'msg_id': msg['message_id'],
-        'time': msg['time'],
-        'user_id': msg['sender']['user_id'],
-        'nickname': msg['sender']['nickname'],
-        'msg': msg['content'],
-    } for msg in msgs]
+    try:
+        bot = await aget_group_bot(group_id, raise_exc=True)
+        msgs = (await get_forward_msg(bot, forward_id))['messages']
+        return [{
+            'msg_id': msg['message_id'],
+            'time': msg['time'],
+            'user_id': msg['sender']['user_id'],
+            'nickname': msg['sender']['nickname'],
+            'msg': msg['message'],
+        } for msg in msgs]
+    except Exception as e:
+        logger.warning(f"rpc获取转发消息失败: {get_exc_desc(e)}")
+        return None
 
 group_msg_segments = {}
 

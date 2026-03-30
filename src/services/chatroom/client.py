@@ -49,7 +49,7 @@ MSG_HISTORY_LIMIT = 100
 HEARTBEAT_INTERVAL = 5
 HEARTBEAT_FAIL_LIMIT = 3
 RPC_TIMEOUT = 10
-IMAGE_OPEN_COMMAND = 'code {local_image_path}'
+IMAGE_OPEN_COMMAND = 'cursor {local_image_path}'
 SERVER_LOG_LINE_LIMIT = 100
 SPLIT_SEND_MSG_LEN = 2 ** 18
 
@@ -58,6 +58,10 @@ PALLETE = [
 ]
 
 # ------------------------------------ 工具 ------------------------------------ #
+
+def get_md5(s: str) -> str:
+    import hashlib
+    return hashlib.md5(s.encode()).hexdigest()
 
 class PeriodControl:
     def __init__(self, interval):
@@ -92,16 +96,7 @@ class FileDB:
         with open(self.path, 'w', encoding='utf-8') as f:
             json.dump(self.data, f, indent=4, ensure_ascii=False)
 
-    def get(self, key: str, default=None):
-        """
-        - 获取某个key的值，找不到返回default
-        - 直接返回缓存对象，若要进行修改又不影响DB内容则必须自行deepcopy
-        """
-        assert isinstance(key, str), f'key必须是字符串，当前类型: {type(key)}'
-        return self.data.get(key, default)
-
-    def get_copy(self, key: str, default=None):
-        assert isinstance(key, str), f'key必须是字符串，当前类型: {type(key)}'
+    def get(self, key, default=None):
         return deepcopy(self.data.get(key, default))
 
     def set(self, key, value):
@@ -184,6 +179,10 @@ async def open_image(seg):
 async def click_to_open_image(group_id, message_id, seg_ind):
     try:
         msg = await rpc_get_msg(group_id, message_id)
+        if not msg:
+            log_box.add_line(f"打开图片失败: 无法获取消息")
+            set_footer_split_text("打开图片失败: 无法获取消息", 1.0)
+            return
         # log_box.add_line(f"打开图片: {message_id} {seg_ind} {msg}")
         seg = msg['msg'][seg_ind]
         if seg['type'] != 'image':
@@ -254,6 +253,82 @@ else:
         try:
             proc.kill()
         except:
+            pass
+
+async def paste_image_file():
+    paste_dir = os.path.join(TMP_FILE_FOLDER, 'paste')
+    os.makedirs(paste_dir, exist_ok=True)
+    out_path = os.path.join(
+        paste_dir,
+        f"clipboard_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png",
+    )
+    code = f"""
+import os
+import shutil
+import subprocess
+out_path = {repr(out_path)}
+saved = False
+try:
+    from PIL import ImageGrab
+    im = ImageGrab.grabclipboard()
+    if im is not None:
+        im.save(out_path)
+        saved = True
+except Exception:
+    pass
+if not saved and shutil.which("xclip"):
+    for mime in (
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/bmp",
+        "image/webp",
+    ):
+        try:
+            data = subprocess.check_output(
+                ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if data:
+                with open(out_path, "wb") as f:
+                    f.write(data)
+                saved = True
+                break
+        except Exception:
+            pass
+if not saved and shutil.which("wl-paste"):
+    for args in (["wl-paste", "--type", "image/png"], ["wl-paste"]):
+        try:
+            data = subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=5)
+            if data:
+                with open(out_path, "wb") as f:
+                    f.write(data)
+                saved = True
+                break
+        except Exception:
+            pass
+if saved and os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+    print(out_path)
+else:
+    try:
+        if os.path.isfile(out_path):
+            os.remove(out_path)
+    except OSError:
+        pass
+    print(" ")
+"""
+    proc, file_path, err = await run_code_async(code)
+    try:
+        if not file_path.strip():
+            log_box.add_line("剪贴板中没有图片")
+            set_footer_split_text("剪贴板中没有图片", 1.0)
+            return
+        add_content_to_cmdline(f"pic[{file_path.strip()}]", False)
+    finally:
+        try:
+            proc.kill()
+        except Exception:
             pass
 
 async def update_server_log(clear_content=True):
@@ -574,6 +649,31 @@ def set_footer_split_text(text, continue_seconds=None):
 
 # ------------------------------------ RPC ------------------------------------ #
 
+# get_msg_loop 由 reconnect_loop 在连接成功后启动；重连前必须取消，否则旧任务与 aiorpcx 后台
+# process_messages 并发，容易导致 EBADF（Errno 9）等问题。不可在 send_request->close 的路径里
+# await 取消当前任务（会自死锁），因此仅由 connect /reconnect /心跳熔断 显式收尾。
+_msg_loop_task = None
+
+async def _stop_msg_loop_task():
+    global _msg_loop_task
+    if _msg_loop_task is None or _msg_loop_task.done():
+        _msg_loop_task = None
+        return
+    t = _msg_loop_task
+    cur = asyncio.current_task()
+    t.cancel()
+    if t is cur:
+        _msg_loop_task = None
+        return
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+    _msg_loop_task = None
+
+
 class Session:
     def __init__(self, host, port, token):
         self.host = host
@@ -581,29 +681,52 @@ class Session:
         self.token = token
         self.session = None
         self.ws_client = None
+        self._close_lock = asyncio.Lock()
     
     def is_connected(self):
         return self.session is not None
 
     async def connect(self):
-        ws = aiorpcx.connect_ws(f'ws://{self.host}:{self.port}') 
-        self.session = await ws.__aenter__()
-        self.ws_client = ws
+        await _stop_msg_loop_task()
+        await self.close()
+        # 旧 socket 释放不完整时立刻再 connect，asyncio 上易出现 Errno 9（EBADF）
+        await asyncio.sleep(0.1)
+        ws = aiorpcx.connect_ws(f'ws://{self.host}:{self.port}')
+        try:
+            self.session = await ws.__aenter__()
+            self.ws_client = ws
+        except BaseException:
+            self.session = None
+            self.ws_client = None
+            try:
+                await ws.__aexit__(None, None, None)
+            except Exception:
+                pass
+            raise
     
     async def close(self):
-        if self.session:
-            await self.ws_client.__aexit__(None, None, None)
+        async with self._close_lock:
+            await self._close_unlocked()
+    
+    async def _close_unlocked(self):
+        if self.ws_client is not None:
+            try:
+                await self.ws_client.__aexit__(None, None, None)
+            except Exception:
+                pass
             self.session = None
             self.ws_client = None
     
     async def send_request(self, method, params=None, default=None, timeout=RPC_TIMEOUT):
         try:
+            if self.session is None:
+                raise RuntimeError('RPC session not connected')
             if params is None:
                 params = []
             params = [self.token] + params
             return await asyncio.wait_for(self.session.send_request(method, params), timeout)
         except Exception as exc:
-            self.session = None
+            await self.close()
             log_box.add_line(f"请求失败: {exc}")
             log_box.add_line(f"{traceback.format_exc()}")
             return default
@@ -732,6 +855,7 @@ class ServerDB:
 server_db = ServerDB(CLIENT_NAME)
 
 async def reconnect():
+    await _stop_msg_loop_task()
     await session.close()
 
 # ------------------------------------ 聊天逻辑 ------------------------------------ #
@@ -867,7 +991,7 @@ def get_key_from_face_url_item(item):
 
 # 获取seg中的图片key
 def get_key_from_image_seg(seg):
-    return seg['data']['file_unique']
+    return get_md5(seg['data']['file_unique'])
 
 # 根据seg查找表情名
 def find_face_by_seg(seg):
@@ -973,11 +1097,11 @@ def get_msg_dict(msg):
     }
 
 # 打开真正的forward消息
-async def open_forward_chat(seg):
+async def open_forward_chat(gid, seg):
     fid = seg['data']['id']
-    # msgs = await rpc_get_forward_msg(fid)
-    contents = seg['data']['content']
-    msgs = [get_msg_dict(msg) for msg in contents]
+    msgs = await rpc_get_forward_msg(gid, fid)
+    # contents = seg['data']['content']
+    # msgs = [get_msg_dict(msg) for msg in contents]
     if not msgs:
         log_box.add_line(f"查看聊天记录失败: {fid}")
         return
@@ -1111,7 +1235,7 @@ async def add_msg_to_chatbox(msg, box: TextBox=chat_box):
             content += f'[视频]'
         
         elif seg['type'] == 'forward':
-            content += get_button_str("[聊天记录]", open_forward_chat, [seg])
+            content += get_button_str("[聊天记录]", open_forward_chat, [gdata.cur_group_id, seg])
 
         elif seg['type'] == 'file':
             content += f'[文件:{seg["data"].get("file")}]'
@@ -1198,6 +1322,8 @@ async def get_group_new_msg():
     # 获取目前的群的新消息
     if gdata.cur_group_id:
         new_msgs = await rpc_get_group_new_msg(gdata.cur_group_id)
+        if not new_msgs:
+            return
         # log_box.add_line(f"获取到新消息: {new_msgs}")
         new_msgs.sort(key=lambda x: x['time'])
         for i, msg in enumerate(new_msgs):
@@ -1212,6 +1338,8 @@ async def get_group_new_msg():
     for group in gdata.opened_group:
         if str(group['group_id']) != str(gdata.cur_group_id):
             new_msgs = await rpc_get_group_new_msg(group['group_id'])
+            if not new_msgs:
+                continue
 
             # 更新未读消息数
             if str(group['group_id']) not in gdata.unread_msg:
@@ -1332,77 +1460,88 @@ def switch_self_id(user_id):
 
 # 发送消息
 async def send_msg(msg):
-    # 匹配纯文本
-    msg = re.sub(r'raw\[(.*?)\]', r'\1', msg)
-    # 匹配回复 
-    reply_list = re.findall(r'>\d{2}:\d{2}:\d{2}\.\d{1}', msg) + re.findall(r'>\d{2}:\d{2}:\d{2}', msg)
-    if reply_list and len(reply_list) == 1:
-        time_id = reply_list[0][1:]
-        if m := find_msg_by_time_id(time_id):
-            msg = msg.replace(f'>{time_id}', f'[CQ:reply,id={m["msg_id"]}]')
-        else:
-            log_box.add_line(f'发送失败 无效的回复: {time_id}')
-            return
-    # 匹配at
-    at_list = re.findall(r'@(\d+)', msg)
-    for at in at_list:
-        msg = msg.replace(f'@{at}', f'[CQ:at,qq={at}]')
-    # 匹配图片 
-    pic_list = re.findall(r'pic\[(.*?)\]', msg)
-    for pic in pic_list:
-        if not pic.startswith('http'):
-            image_path = pic
-            # 非GIF先缩小并保存为jpg
-            if not pic.endswith('.gif'):
-                image = Image.open(image_path).convert('RGB')
-                image.thumbnail((1024, 1024))
-                os.makedirs(TMP_FILE_FOLDER, exist_ok=True)
-                tmp_save_path = os.path.join(TMP_FILE_FOLDER, 'image_to_send.jpg')
-                image.save(tmp_save_path)
-                image_path = tmp_save_path
-            # 编码为base64发送
-            with open(image_path, 'rb') as f:
-                b64_image = f"base64://{base64.b64encode(f.read()).decode()}"
-        msg = msg.replace(f'pic[{pic}]', f'[CQ:image,file={b64_image}]')
-    # 匹配表情 
-    face_list = re.findall(r'#(\w+)', msg)
-    for face in face_list:
-        if face_data := find_face_by_name(face):
-            url = face_data['url']
-            key = face_data['key']
-            # 旧版QQ表情链接可以直接发送
-            if url.startswith('https://gchat.qpic.cn/'):
-                msg = msg.replace(f'#{face}', f'[CQ:image,file={face_data["url"]}]')
+    if isinstance(msg, str):
+        # 匹配纯文本
+        is_raw = re.match(r'raw\[(.*?)\]', msg)
+        if is_raw:
+            msg = is_raw.group(1)
+        # 匹配回复 
+        reply_list = re.findall(r'>\d{2}:\d{2}:\d{2}\.\d{1}', msg) + re.findall(r'>\d{2}:\d{2}:\d{2}', msg)
+        if reply_list and len(reply_list) == 1:
+            time_id = reply_list[0][1:]
+            if m := find_msg_by_time_id(time_id):
+                msg = msg.replace(f'>{time_id}', f'[CQ:reply,id={m["msg_id"]}]')
             else:
-                # 如果有缓存的情况下使用缓存，没有的情况下按照url下载图片
-                if image_path := get_local_image_path(key, url):
-                    msg = msg.replace(f'#{face}', get_image_cq(image_path))
+                log_box.add_line(f'发送失败 无效的回复: {time_id}')
+                return
+        # 匹配at
+        at_list = re.findall(r'@(\d+)', msg)
+        for at in at_list:
+            msg = msg.replace(f'@{at}', f'[CQ:at,qq={at}]')
+        # 匹配图片 
+        pic_list = re.findall(r'pic\[(.*?)\]', msg)
+        for pic in pic_list:
+            if not pic.startswith('http'):
+                image_path = pic
+                # 非GIF先缩小并保存为jpg
+                if not pic.endswith('.gif'):
+                    image = Image.open(image_path).convert('RGB')
+                    image.thumbnail((1024, 1024))
+                    os.makedirs(TMP_FILE_FOLDER, exist_ok=True)
+                    tmp_save_path = os.path.join(TMP_FILE_FOLDER, 'image_to_send.jpg')
+                    image.save(tmp_save_path)
+                    image_path = tmp_save_path
+                # 编码为base64发送
+                with open(image_path, 'rb') as f:
+                    b64_image = f"base64://{base64.b64encode(f.read()).decode()}"
+            msg = msg.replace(f'pic[{pic}]', f'[CQ:image,file={b64_image}]')
+        # 匹配表情 
+        face_list = re.findall(r'#(\w+)', msg)
+        for face in face_list:
+            if face_data := find_face_by_name(face):
+                url = face_data['url']
+                key = face_data['key']
+                # 旧版QQ表情链接可以直接发送
+                if url.startswith('https://gchat.qpic.cn/'):
+                    msg = msg.replace(f'#{face}', f'[CQ:image,file={face_data["url"]}]')
                 else:
-                    log_box.add_line(f'发送失败，无法下载表情: {face}')
-                    return
-        else:
-            log_box.add_line(f'发送失败 无效的表情: {face}')
-            return
-    # 匹配复读
-    repeat_list = re.findall(r'r\[-?\d+\]', msg)
-    if repeat_list and len(repeat_list) == 1:
-        id = repeat_list[0].replace('r[', '').replace(']', '')
-        if m := find_msg_by_id(id):
-            msg = m['msg']
-            for seg in msg:
-                # 如果是图片，有缓存的情况下使用缓存，没有的情况下下载图片再发送
-                if seg['type'] == 'image':
-                    key = get_key_from_image_seg(seg)
-                    url = seg['data']['url']
-                    if image_path := get_local_image_path(key, url):
-                        with open(image_path, 'rb') as f:
-                            b64_image = f"base64://{base64.b64encode(f.read()).decode()}"
-                        seg['data'] = { "file": b64_image }
-        else:
-            log_box.add_line(f'发送失败 找不到消息: {id}')
-            return
-    if not msg: return
-    msg = config.get('send_prefix', '') + msg + config.get('send_suffix', '')
+                    # 如果有缓存的情况下使用缓存，没有的情况下按照url下载图片
+                    if image_path := await get_local_image_path(key, url):
+                        msg = msg.replace(f'#{face}', get_image_cq(image_path))
+                    else:
+                        log_box.add_line(f'发送失败，无法下载表情: {face}')
+                        return
+            else:
+                log_box.add_line(f'发送失败 无效的表情: {face}')
+                return
+        # 匹配复读
+        repeat_list = re.findall(r'r\[-?\d+\]', msg)
+        if repeat_list and len(repeat_list) == 1:
+            id = repeat_list[0].replace('r[', '').replace(']', '')
+            if m := find_msg_by_id(id):
+                msg = m['msg']
+                for seg in msg:
+                    # 如果是图片，有缓存的情况下使用缓存，没有的情况下下载图片再发送
+                    if seg['type'] == 'image':
+                        key = get_key_from_image_seg(seg)
+                        url = seg['data']['url']
+                        if image_path := await get_local_image_path(key, url):
+                            with open(image_path, 'rb') as f:
+                                b64_image = f"base64://{base64.b64encode(f.read()).decode()}"
+                            seg['data'] = { "file": b64_image }
+            else:
+                log_box.add_line(f'发送失败 找不到消息: {id}')
+                return
+    
+        if not msg: return
+
+        if not is_raw:
+            msg = config.get('send_prefix', '') + msg + config.get('send_suffix', '')
+    
+    else:
+        msg = [{'type': 'text', 'data': {'text': config.get('send_prefix', '')}}] \
+            + msg + [{'type': 'text', 'data': {'text': config.get('send_suffix', '')}}]
+    
     log_box.add_line(f"发送消息到{gdata.cur_group_name}({gdata.cur_group_id}): {limit_str_len(str(msg), 100)}")
     await rpc_send_group_msg_split(gdata.cur_group_id, msg)
 
@@ -1411,6 +1550,7 @@ async def send_msg(msg):
 
 # 服务器连接循环
 async def reconnect_loop():
+    global _msg_loop_task
     while True:
         async with PeriodControl(RECONNECT_INTERVAL):
             if not session.is_connected():
@@ -1440,7 +1580,8 @@ async def reconnect_loop():
                     else:
                         await enter_group(None)
 
-                    aloop.create_task(get_msg_loop())
+                    loop = asyncio.get_running_loop()
+                    _msg_loop_task = loop.create_task(get_msg_loop())
 
                 except Exception as exc:
                     set_footer_split_text("连接失败", 1)
@@ -1483,6 +1624,7 @@ async def cmd_loop():
                         await enter_group(next_group)
                 else:
                     if session.is_connected():
+                        await _stop_msg_loop_task()
                         await session.close()
                     raise urwid.ExitMainLoop()
                 
@@ -1598,17 +1740,20 @@ async def update_loop():
     send_button = CustomButton("[双击发送]", double_click_to_send)
     clear_button = CustomButton("[清空文本]", lambda: cmd_line.clear())
     image_button = CustomButton("[发送图片]", select_image_file)
+    paste_image_button = CustomButton("[粘贴图片]", paste_image_file)
     face_button = CustomButton("[发送表情]", show_hide_face_bar)
     btn_bar.dividechars = 0
     btn_bar.contents = [
         (urwid.Text('---'), btn_bar.options(width_type='pack')),
         (down_button, btn_bar.options(width_type='pack')),
-        (urwid.Text('--'), btn_bar.options(width_type='pack')),
-        (send_button, btn_bar.options(width_type='pack')),
+        # (urwid.Text('--'), btn_bar.options(width_type='pack')),
+        # (send_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--'), btn_bar.options(width_type='pack')),
         (face_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--'), btn_bar.options(width_type='pack')),
         (image_button, btn_bar.options(width_type='pack')),
+        (urwid.Text('--'), btn_bar.options(width_type='pack')),
+        (paste_image_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--'), btn_bar.options(width_type='pack')),
         (clear_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--------'), btn_bar.options(width_type='pack')),
@@ -1720,6 +1865,7 @@ async def heartbeat_loop():
                     log_box.add_line(f"{traceback.format_exc()}")
                     if fail_count >= HEARTBEAT_FAIL_LIMIT:
                         log_box.add_line(f"心跳失败次数过多，断开连接")
+                        await _stop_msg_loop_task()
                         await session.close()
                         fail_count = 0
 

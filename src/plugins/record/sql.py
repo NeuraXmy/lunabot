@@ -11,6 +11,16 @@ MSG_TABLE_NAME  = "msg_{}"
 _conn: aiosqlite.Connection = None         # 连接
 _created_table_group_ids = set()             # 是否创建过表
 
+async def _ensure_msg_table_indexes(conn: aiosqlite.Connection, gid: int):
+    """为群消息表创建时间相关索引（IF NOT EXISTS，兼容已存在的旧表）。"""
+    table = MSG_TABLE_NAME.format(gid)
+    await conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{table}_time ON {table}(time)"
+    )
+    await conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{table}_user_time ON {table}(user_id, time)"
+    )
+
 # 获得连接 
 async def get_conn(group_id: int | list[int]):
     global _conn, _created_table_group_ids
@@ -35,6 +45,7 @@ async def get_conn(group_id: int | list[int]):
                     content TEXT
                 )
             """)
+            await _ensure_msg_table_indexes(_conn, gid)
             _created_table_group_ids.add(gid)
             table_created = True
     if table_created:

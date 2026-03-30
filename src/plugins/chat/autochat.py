@@ -59,6 +59,15 @@ start_rpc_service(
 )
 
 
+def process_msg_for_autochat(msg: dict):
+    first_seg = msg['msg'][0]
+    if first_seg['type'] == 'text' and first_seg['data']['text'].strip().startswith('[ルナ茶]'):
+        msg['user_id'] = 1635841739
+        msg['nickname'] = 'ルナ茶'
+        first_seg['data']['text'] = first_seg['data']['text'].replace('[ルナ茶]', '')
+    return msg
+
+
 # 获取自身信息
 @rpc_method(RPC_SERVICE, 'get_self_info')
 async def handle_get_self_info(cid: str, group_id: int):
@@ -97,7 +106,7 @@ async def handle_get_group_msg(cid: str, group_id: int, limit: int):
         if isinstance(msg['time'], datetime):
            msg['time'] = int(msg['time'].timestamp())
         ret.append(msg)
-    return ret
+    return [process_msg_for_autochat(msg) for msg in ret]
 
 # 请求LLM
 @rpc_method(RPC_SERVICE, 'query_llm')
@@ -172,5 +181,5 @@ async def handle_get_new_msgs(cid: str):
         return []
     msgs = message_pool.get(cid, [])
     message_pool[cid] = []
-    return msgs
+    return [process_msg_for_autochat(msg) for msg in msgs]
 

@@ -72,6 +72,7 @@ class GroupStatus:
     self_msg_ids: list[int]
     last_check_willing_time: float
     last_reply_time: float
+    latest_msg_id: int
     
     @staticmethod
     def load(group_id):
@@ -82,6 +83,7 @@ class GroupStatus:
             self_msg_ids=data.get('self_msg_ids', []),
             last_check_willing_time=data.get('last_check_willing_time', None),
             last_reply_time=data.get('last_reply_time', None),
+            latest_msg_id=data.get('latest_msg_id', None),
         )
     
     def save(self):
@@ -90,6 +92,7 @@ class GroupStatus:
             'self_msg_ids': self.self_msg_ids,
             'last_check_willing_time': self.last_check_willing_time,
             'last_reply_time': self.last_reply_time,
+            'latest_msg_id': self.latest_msg_id,
         })
 
 
@@ -235,8 +238,10 @@ async def generate_summary(text: str) -> str:
 # ================ 主聊天逻辑 ================= #
     
 _self_infos: dict[int, dict] = {}
+group_queues: dict[int, asyncio.Queue] = {}
 
-async def chat(msg: Message):
+
+async def chat(msg: Message, delayed_triggered: bool = False):
     if msg.group_id not in _self_infos:
         _self_infos[msg.group_id] = await rpc_get_self_info(msg.group_id)
     self_id = int(_self_infos[msg.group_id]['self_id'])
@@ -252,7 +257,8 @@ async def chat(msg: Message):
     if status.last_reply_time and msg.time.timestamp() <= status.last_reply_time:
         return
     
-    info(f"{msg.group_id} 的新消息 {msg.msg_id} {msg.nickname}({msg.user_id}): {get_plain_text(msg)}")
+    if not delayed_triggered:
+        info(f"{msg.group_id} 的新消息 {msg.msg_id} {msg.nickname}({msg.user_id}): {get_plain_text(msg)}")
     
     # ---------------- 更新意愿值 ---------------- #
 
@@ -278,20 +284,38 @@ async def chat(msg: Message):
         for kw, value in config.get('chat.willing.increase_keywords', {}).items():
             if kw.lower() in plain_text:
                 delta += value
+        # 延迟触发
+        if delayed_triggered:
+            # 如果消息发送到延迟触发之间没有新的消息，则说明是消息末尾，额外增加意愿
+            if status.latest_msg_id == msg.msg_id:
+                delta += config.get('chat.willing.increase_per_delayed_trigger')
+            else:
+                # 否则不进行判断
+                return
+            log_suffix = "(延迟)"
+        else:
+            log_suffix = ""
         # 群组调整
         delta *= config.get('chat.willing.group_scale', {}).get(str(msg.group_id), 1.0)
         last_willingness = status.willingness
         status.willingness += delta
         status.willingness = min(status.willingness, config.get('chat.willing.limit'))
         status.last_check_willing_time = time.time()
+        status.latest_msg_id = msg.msg_id
         status.save()
-
         reply_rate = min(max(status.willingness, 0.0), 1.0)
         if random.random() > reply_rate:
-            info(f"意愿值: {last_willingness:.4f} -> {status.willingness:.4f}")
+            info(f"意愿值: {last_willingness:.4f} -> {status.willingness:.4f} {log_suffix}")
+            if not delayed_triggered:
+                # 进行延迟触发
+                delay_seconds = config.get('chat.willing.delayed_trigger_seconds')
+                async def delay_task():
+                    await asyncio.sleep(delay_seconds)
+                    group_queues[msg.group_id].put_nowait((msg, True))
+                asyncio.create_task(delay_task())
             return
         
-        info(f"意愿值: {last_willingness:.4f} -> {status.willingness:.4f}, 决定回复该消息")
+        info(f"意愿值: {last_willingness:.4f} -> {status.willingness:.4f} {log_suffix}, 决定回复该消息")
         await asyncio.sleep(config.get('chat.get_history_msg_delay_seconds'))
 
     except:
@@ -594,15 +618,14 @@ async def chat(msg: Message):
 
 # ================ 主循环 ================= #
 
-group_queues: dict[int, asyncio.Queue] = {}
 
 
 async def group_message_worker(group_id: int, queue: asyncio.Queue):
     while True:
         try:
-            msg = await asyncio.wait_for(queue.get(), timeout=3*60*60)
+            msg, delayed_triggered = await asyncio.wait_for(queue.get(), timeout=3*60*60)
             try:
-                await chat(msg)
+                await chat(msg, delayed_triggered=delayed_triggered)
             except Exception as e:
                 error(f"群 {group_id} 消息处理异常: {get_exc_desc(e)}")
             finally:
@@ -635,7 +658,7 @@ async def main():
                 queue = asyncio.Queue()
                 group_queues[group_id] = queue
                 asyncio.create_task(group_message_worker(group_id, queue))
-            group_queues[group_id].put_nowait(msg)
+            group_queues[group_id].put_nowait((msg, False))
 
 
 if __name__ == '__main__':
