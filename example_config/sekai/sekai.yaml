@@ -76,7 +76,6 @@ deck:
     - url: http://127.0.0.1:45678
       weight: 8
 
-  music_meta_url: https://storage.sekai.best/sekai-best-assets/music_metas.json
   data_update_interval_seconds: 30
   default_algs: ['dfs', 'ga']
 

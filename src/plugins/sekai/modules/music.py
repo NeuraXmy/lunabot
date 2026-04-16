@@ -31,12 +31,6 @@ music_name_retriever = get_text_retriever(f"music_name")
 music_cn_titles = WebJsonRes("曲名中文翻译", "https://i18n-json.sekai.best/zh-CN/music_titles.json", update_interval=timedelta(days=1))
 music_en_titles = WebJsonRes("曲名英文翻译", "https://i18n-json.sekai.best/en/music_titles.json", update_interval=timedelta(days=1))
 
-musicmetas_json = WebJsonRes(
-    name="MusicMeta", 
-    url = config.get("deck.music_meta_url"),
-    update_interval=timedelta(hours=1),
-)
-
 
 DIFF_NAMES = [
     ("easy", "Easy", "EASY", "ez", "EZ"),
@@ -708,6 +702,7 @@ LEADERBOARD_DIFF_PRIORITY = {
 
 # 获取歌曲分数排行榜数据
 async def get_music_leaderboard_data(
+    region: str,
     skills: list[float],
     skill_strategy: str,
     deck_bonus: float,
@@ -718,7 +713,7 @@ async def get_music_leaderboard_data(
     target: str | list[str] = 'all',
     live_type: str | list[str] = 'all',
 ) -> list[dict]:
-    musicmetas = await musicmetas_json.get(raise_on_no_data=False)
+    musicmetas = await music_meta_jsons[region].get(raise_on_no_data=False)
     if not musicmetas:
         return []
 
@@ -862,8 +857,8 @@ async def get_music_leaderboard_data(
     return rows
 
 # 用于歌曲详情中排行榜的缓存
-_last_musicmeta_hash = None
-_last_music_leaderboard_info: dict[tuple[str, str, int], dict] = {}
+_last_musicmeta_hash: dict[str, str] = {}
+_last_music_leaderboard_info: dict[str, dict[tuple[str, str, int], dict]] = {}
 
 # 用于歌曲详情中排行榜的参数
 LEADERBOARD_TARGET_NAMES = { 'score': "分数", 'pt': "PT", 'pt/time': "时速" }
@@ -1099,15 +1094,16 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
 
     # 更新歌曲排行缓存
     global _last_musicmeta_hash, _last_music_leaderboard_info
-    musicmeta_hash = await musicmetas_json.get_hash()
+    musicmeta_hash = await music_meta_jsons[ctx.region].get_hash()
     live_type_keys = list(LEADERBOARD_LIVETYPE_NAMES.keys())
     target_keys = list(LEADERBOARD_TARGET_NAMES.keys())
-    if musicmeta_hash and musicmeta_hash != _last_musicmeta_hash:
-        _last_musicmeta_hash = musicmeta_hash
-        _last_music_leaderboard_info = {}
+    if musicmeta_hash and musicmeta_hash != _last_musicmeta_hash.get(ctx.region):
+        _last_musicmeta_hash[ctx.region] = musicmeta_hash
+        _last_music_leaderboard_info[ctx.region] = {}
         for live_type in live_type_keys:
             for target in target_keys:
                 leaderboard = await get_music_leaderboard_data(
+                    region=ctx.region,
                     skills=LEADERBOARD_LIVETYPE_SKILLS[live_type],
                     skill_strategy='avg',
                     deck_bonus=LEADERBOARD_DECK_BONUS,
@@ -1126,14 +1122,14 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
                             case 'score':   info['value'] = f"{item[f'{live_type}_score']*100:.1f}%"
                             case 'pt':      info['value'] = str(item[f'{live_type}_pt'])
                             case 'pt/time': info['value'] = f"{item[f'{live_type}_pt_per_hour']/10000:.2f}w/h"
-                        _last_music_leaderboard_info[(live_type, target, item['music_id'])] = info
+                        _last_music_leaderboard_info[ctx.region][(live_type, target, item['music_id'])] = info
     
-    leaderboard_music_num = len(_last_music_leaderboard_info) // (len(LEADERBOARD_LIVETYPE_NAMES) * len(LEADERBOARD_TARGET_NAMES))
+    leaderboard_music_num = len(_last_music_leaderboard_info.get(ctx.region, {})) // (len(LEADERBOARD_LIVETYPE_NAMES) * len(LEADERBOARD_TARGET_NAMES))
     leaderboard_matrix: list[list[dict | None]] = []
     for live_type in live_type_keys:
         leaderboard_matrix.append([])
         for target in target_keys:
-            leaderboard_matrix[-1].append(_last_music_leaderboard_info.get((live_type, target, mid), None))
+            leaderboard_matrix[-1].append(_last_music_leaderboard_info.get(ctx.region, {}).get((live_type, target, mid), None))
             
     # 绘图
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
@@ -1501,11 +1497,11 @@ async def get_music_audio_mp3_path(ctx: SekaiHandlerContext, mid: int) -> Option
 # 获取歌曲长度并缓存
 async def get_music_audio_length(ctx: SekaiHandlerContext, mid: int) -> Optional[timedelta]:
     # 尝试从缓存获取
-    key = f"music_audio_lengths.jp_{mid}"
+    key = f"music_audio_lengths.{ctx.region}_{mid}"
     if length := file_db.get(key, None):
         return timedelta(seconds=length)
     # 尝试从music_meta获取
-    music_metas = await musicmetas_json.get(raise_on_no_data=False)
+    music_metas = await music_meta_jsons[ctx.region].get(raise_on_no_data=False)
     if music_metas and (item := find_by(music_metas, 'music_id', mid)):
         length = item['music_time']
     else:

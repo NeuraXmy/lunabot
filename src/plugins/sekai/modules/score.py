@@ -13,7 +13,6 @@ from .music import (
     get_music_diff_level,
     is_valid_music,
     get_music_diff_info,
-    musicmetas_json,
     get_music_leaderboard_data,
 )
 from decimal import Decimal, ROUND_DOWN
@@ -151,7 +150,7 @@ def get_valid_scores(target_point: int, event_rate: int, max_event_bonus: int, l
 
 # 合成控分图片
 async def compose_score_control_image(ctx: SekaiHandlerContext, target_point: int, music_id: int, wl: bool) -> Image.Image:
-    meta = find_by(await musicmetas_json.get(), "music_id", music_id)
+    meta = find_by(await music_meta_jsons[ctx.region].get(), "music_id", music_id)
     assert_and_reply(meta, f"找不到歌曲ID={music_id}的基础分数据")
     event_rate = int(meta['event_rate'])
     valid_scores = await run_in_pool(
@@ -284,7 +283,7 @@ async def compose_custom_room_score_control_image(ctx: SekaiHandlerContext, targ
     results.sort(key=lambda x: (x[1], -x[0]))
 
     # 查找结果中出现的pt系数对应的歌曲
-    music_metas = find_by(await musicmetas_json.get(), "difficulty", "master", mode='all')
+    music_metas = find_by(await music_meta_jsons[ctx.region].get(), "difficulty", "master", mode='all')
     MUSIC_NUM_PER_EVENT_RATE = 3
     event_rate_music_list_map: dict[int, list[dict]] = {}
     ok_results = []
@@ -369,15 +368,15 @@ async def compose_music_meta_image(ctx: SekaiHandlerContext, mids: list[int]) ->
                 style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=BLACK)
                 style2 = TextStyle(font=DEFAULT_FONT,      size=20, color=(50, 50, 50))
                 
-                metas = find_by(await musicmetas_json.get(), "music_id", mid, mode='all')
+                metas = find_by(await music_meta_jsons[ctx.region].get(), "music_id", mid, mode='all')
                 assert_and_reply(metas, f"找不到歌曲ID={mid}的Meta数据")
 
                 with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_bg(roundrect_bg()).set_padding(16):
                     # 歌曲标题
                     with HSplit().set_content_align('l').set_item_align('l').set_sep(4):
                         ImageBox(music_cover, size=(48, 48), use_alphablend=False)
-                        TextBox(f"【{mid}】{music_title}", TextStyle(font=DEFAULT_BOLD_FONT, size=24, color=BLACK))
-                    TextBox(f"以日服为准，参考分数使用5张技能加分100%，数据来源：33Kit", 
+                        TextBox(f"【{ctx.region.upper()}-{mid}】{music_title}", TextStyle(font=DEFAULT_BOLD_FONT, size=24, color=BLACK))
+                    TextBox(f"参考分数使用5张技能加分100%，数据来源：33Kit", 
                             TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=BLACK))
 
                     # 信息
@@ -498,6 +497,7 @@ async def compose_music_board_image(
     # 计算分数信息
     keep_one_diff_per_music = (target == 'time')
     rows = await get_music_leaderboard_data(
+        region=ctx.region,
         skills=skills,
         skill_strategy=skill_strategy,
         deck_bonus=deck_bonus,
@@ -602,7 +602,7 @@ async def compose_music_board_image(
             texts = [s for s in (skill_text, strategy_text, power_text, deck_bonus_text, play_interval_text) if s]
             texts = '  -  '.join(texts)
 
-            title = f"{live_text}歌曲排行  -  {target_text} {order_text}  -  数据与公式来自33Kit  -  第{page}页/共{page_num}页\n"
+            title = f"{ctx.region.upper()} {live_text}歌曲排行  -  {target_text} {order_text}  -  数据与公式来自33Kit  -  第{page}页/共{page_num}页\n"
             if texts:
                 title += texts + "\n"
             title += f"发送\"/歌曲排行help\"查看如何修改比较依据以及自定义参数"
@@ -707,7 +707,7 @@ async def compose_music_board_image(
 pjsk_score_control = SekaiCmdHandler([
     "/pjsk score",
     "/控分",
-], regions=["jp"], prefix_args=['wl'])
+], prefix_args=['wl'])
 pjsk_score_control.check_cdrate(cd).check_wblist(gbl)
 @pjsk_score_control.handle()
 async def _(ctx: SekaiHandlerContext):
@@ -739,7 +739,7 @@ async def _(ctx: SekaiHandlerContext):
 pjsk_custom_room_score_control = SekaiCmdHandler([
     "/pjsk custom room score", "/custom room score",
     "/自定义房间控分", "/自定义房控分", "/自定义控分"
-], regions=["jp"])
+])
 pjsk_custom_room_score_control.check_cdrate(cd).check_wblist(gbl)
 @pjsk_custom_room_score_control.handle()
 async def _(ctx: SekaiHandlerContext):
@@ -764,7 +764,7 @@ async def _(ctx: SekaiHandlerContext):
 pjsk_music_meta = SekaiCmdHandler([
     "/pjsk music meta", "/music meta",
     "/歌曲meta", 
-], regions=["jp"], priority=1)
+], priority=1)
 pjsk_music_meta.check_cdrate(cd).check_wblist(gbl)
 @pjsk_music_meta.handle()
 async def _(ctx: SekaiHandlerContext):
@@ -793,7 +793,7 @@ async def _(ctx: SekaiHandlerContext):
 pjsk_music_board = SekaiCmdHandler([
     "/pjsk music board", "/music board",
     "/歌曲排行", "/歌曲比较", "/歌曲排名",
-], regions=["jp"], priority=1)
+], priority=1)
 pjsk_music_board.check_cdrate(cd).check_wblist(gbl)
 @pjsk_music_board.handle()
 async def _(ctx: SekaiHandlerContext):

@@ -6,6 +6,8 @@ debug_log_img_cache: false                    # 是否启用解包资源图片�
 
 # 日服
 jp:
+  music_meta: https://xxx/music_metas.json
+
   masterdata:
     sources:
       - name: "xxx"   # MaterData数据源名称

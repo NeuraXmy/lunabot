@@ -1098,7 +1098,7 @@ class StaticImageRes:
 # ================================ 网页Json资源 ================================ #
 
 class WebJsonRes:
-    def __init__(self, name: str, url: str, update_interval: timedelta = None, file_cache: bool = True):
+    def __init__(self, name: str, url: str | ConfigItem, update_interval: timedelta = None, file_cache: bool = True):
         self.name = name
         self.url = url
         self.update_interval = update_interval
@@ -1110,7 +1110,7 @@ class WebJsonRes:
             self.file_cache_path = f"{SEKAI_DATA_DIR}/webjson/{self.name}.json"
     
     async def _download(self):
-        self.data = await download_json(self.url)
+        self.data = await download_json(get_cfg_or_value(self.url))
         self.hash = get_md5(dumps_json(self.data, indent=False).encode('utf-8'))
         self.update_time = datetime.now()
         logger.info(f"网页Json资源 [{self.name}] 更新成功")
@@ -1147,4 +1147,13 @@ class WebJsonRes:
         await self._check_before_get(timeout, raise_on_no_data)
         return self.hash
     
+
+music_meta_jsons = {
+    region: WebJsonRes(
+        name=f"MusicMeta_{region}",
+        url=asset_config.item(f"{region}.music_meta"),
+        update_interval=timedelta(hours=1),
+    )
+    for region in ALL_SERVER_REGIONS
+}
 
