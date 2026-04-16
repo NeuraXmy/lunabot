@@ -350,7 +350,7 @@ async def compose_area_item_upgrade_materials_image(ctx: SekaiHandlerContext, qi
     area_item_lv_materials: dict[int, dict[int, dict[int, int]]] = {}
     for item_id in item_ids:
         for lv, resbox_id in area_item_lv_shop_item_resbox_ids[item_id].items():
-            for cost in (await ctx.md.shop_items.find_by('resourceBoxId', resbox_id)).get('costs', []):
+            for cost in (await SekaiHandlerContext.from_region('jp').md.shop_items.find_by('resourceBoxId', resbox_id)).get('costs', []):
                 cost = cost['cost']
                 res_id = cost['resourceId']
                 if cost['resourceType'] == 'coin':

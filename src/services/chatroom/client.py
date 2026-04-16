@@ -59,6 +59,16 @@ PALLETE = [
 
 # ------------------------------------ 工具 ------------------------------------ #
 
+def save_json(data, path: str):
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+    os.rename(tmp_path, path)
+
+def load_json(path: str):
+    with open(path, 'r', encoding='utf-8') as f:
+        return json.load(f)
+
 def get_md5(s: str) -> str:
     import hashlib
     return hashlib.md5(s.encode()).hexdigest()
@@ -157,10 +167,14 @@ async def get_local_image_path(key, url=None):
             resp = requests.get(url, timeout=10)
             if resp.status_code!= 200:
                 log_box.add_line(f"下载图片失败: {url} {resp.status_code}")
-                return None
+                set_footer_split_text(f"下载图片失败: HTTP {resp.status_code}", 1)
+                return False
             with open(image_path, 'wb') as f:
                 f.write(resp.content)
-        await asyncio.get_event_loop().run_in_executor(pool_executor, download_image, url, image_path)
+            return True
+            log_box.add_line(f"下载图片成功: {url} -> {image_path}")
+        if not await asyncio.get_event_loop().run_in_executor(pool_executor, download_image, url, image_path):
+            return None
     return image_path
 
 async def open_image_by_url(url):
@@ -176,17 +190,18 @@ async def open_image(seg):
     if image_path:
         os.system(IMAGE_OPEN_COMMAND.format(local_image_path=image_path))
 
-async def click_to_open_image(group_id, message_id, seg_ind):
+async def click_to_open_image(group_id, message_id, seg_ind, image_link):
     try:
         msg = await rpc_get_msg(group_id, message_id)
         if not msg:
-            log_box.add_line(f"打开图片失败: 无法获取消息")
-            set_footer_split_text("打开图片失败: 无法获取消息", 1.0)
-            return
-        # log_box.add_line(f"打开图片: {message_id} {seg_ind} {msg}")
-        seg = msg['msg'][seg_ind]
-        if seg['type'] != 'image':
-            raise Exception(f"消息 {message_id} 第 {seg_ind} 个seg不是图片")
+            log_box.add_line(f"打开图片失败: 无法获取消息，尝试直接打开图片链接")
+            # set_footer_split_text("打开图片失败: 无法获取消息", 1.0)
+            seg = { 'type': 'image', 'data': { 'url': image_link } }
+        else:
+            # log_box.add_line(f"打开图片: {message_id} {seg_ind} {msg}")
+            seg = msg['msg'][seg_ind]
+            if seg['type'] != 'image':
+                raise Exception(f"消息 {message_id} 第 {seg_ind} 个seg不是图片")
         await open_image(seg)
     except Exception as e:
         log_box.add_line(f"打开图片失败: {e}")
@@ -503,7 +518,7 @@ class TextBox(urwid.ListBox):
                     if data.get('link') is not None:
                         segs.append(CustomButton(data['text'], open_image_by_url, [data['link']]))
                     else:
-                        segs.append(CustomButton(data['text'], click_to_open_image, [gdata.cur_group_id, data['msg_id'], data['seg_ind']]))
+                        segs.append(CustomButton(data['text'], click_to_open_image, [gdata.cur_group_id, data['msg_id'], data['seg_ind'], data['link']]))
 
             except Exception as exc:
                 log_box.add_line(f"TextLine {data} 解析失败:")
@@ -755,14 +770,19 @@ async def rpc_get_group_list():
     return await session.send_request('get_group_list', [], default=[])
 
 @require_connected
-async def rpc_get_group_new_msg(group_id):
+async def rpc_get_group_member_names(group_id, user_ids: list[int]):
     global session
-    return await session.send_request('get_group_new_msg', [group_id], default=[])
+    return await session.send_request('get_group_member_names', [group_id, user_ids], default=[])
 
 @require_connected
-async def rpc_get_group_history_msg(group_id, limit):
+async def rpc_get_group_new_msg_and_notice(group_id):
     global session
-    return await session.send_request('get_group_history_msg', [group_id, limit], default=[])
+    return await session.send_request('get_group_new_msg_and_notice', [group_id], default=[])
+
+@require_connected
+async def rpc_get_group_history_msg_and_notice(group_id, limit):
+    global session
+    return await session.send_request('get_group_history_msg_and_notice', [group_id, limit], default=[])
 
 @require_connected
 async def rpc_send_group_msg(group_id, msg):
@@ -964,6 +984,83 @@ async def init_data_by_server():
         json.dump(server_db.data, f, indent=4, ensure_ascii=False)
 
 
+
+USER_NICKNAME_UPDATE_INTERVAL = timedelta(hours=1)
+USER_NICKNAME_SAVE_INTERVAL = timedelta(hours=1)
+user_nickname_cache: dict[tuple[int, int], tuple[str, datetime]] = {}
+user_nickname_cache_last_save_time = datetime.now()
+
+# 加载用户昵称缓存
+def _load_user_nickname_cache():
+    global user_nickname_cache
+    cache_file = os.path.join(this_file_path, 'user_nickname_cache.json')
+    if not os.path.exists(cache_file):
+        return
+    data = load_json(cache_file)
+    for key, value in data.items():
+        group_id, user_id = map(int, key.split('_'))
+        user_nickname_cache[(group_id, user_id)] = (value[0], datetime.fromtimestamp(value[1]))
+        # log_box.add_line(f"加载用户昵称缓存: {value[0]} ({user_id} @{group_id})")
+    log_box.add_line("加载用户昵称缓存成功")
+
+# 保存用户昵称缓存
+def _save_user_nickname_cache():
+    global user_nickname_cache
+    cache_file = os.path.join(this_file_path, 'user_nickname_cache.json')
+    data = {}
+    for key, value in user_nickname_cache.items():
+        data[f"{key[0]}_{key[1]}"] = (value[0], value[1].timestamp())
+    save_json(data, cache_file)
+    log_box.add_line("保存用户昵称缓存成功")
+
+# 更新用户昵称缓存
+def _update_user_nickname_cache(group_id: int, user_id: int, nickname: str, time: datetime):
+    global user_nickname_cache_last_save_time
+    key = (int(group_id), int(user_id))
+    if key not in user_nickname_cache or user_nickname_cache[key][1] < time:
+        user_nickname_cache[key] = (nickname, time)
+        if datetime.now() - user_nickname_cache_last_save_time > USER_NICKNAME_SAVE_INTERVAL:
+            _save_user_nickname_cache()
+            user_nickname_cache_last_save_time = datetime.now()
+
+# 根据qq号查询昵称
+async def _get_cached_nickname(user_id) -> str | None:
+    # 首先查找消息列表尝试更新
+    group_id = gdata.cur_group_id
+    for msg in reversed(gdata.msg_list):
+        if str(msg['user_id']) == str(user_id):
+            _update_user_nickname_cache(group_id, user_id, msg['nickname'], datetime.fromtimestamp(msg['time']))
+    # 如果未超过更新时间，则不重新获取
+    user_id = int(user_id)
+    key = (group_id, user_id)
+    if key in user_nickname_cache and datetime.now() - user_nickname_cache[key][1] < USER_NICKNAME_UPDATE_INTERVAL:
+        return user_nickname_cache[key][0]
+    # 调用rpc重新获取
+    try:
+        nickname = (await rpc_get_group_member_names(group_id, [user_id]))[0]
+        _update_user_nickname_cache(group_id, user_id, nickname, datetime.now())
+        log_box.add_line(f"重新获取昵称: {nickname} ({user_id} @{group_id})")
+        return nickname
+    except:
+        pass
+    return None
+
+# 获取昵称，昵称获取失败则只返回qq号
+async def get_nickname(user_id):
+    nickname = await _get_cached_nickname(user_id)
+    if nickname is None:
+        return str(user_id)
+    return nickname
+
+# 获取昵称(qq号)的描述串，昵称获取失败则只返回qq号
+async def get_user_desc(user_id):
+    nickname = await get_nickname(user_id)
+    if nickname is None:
+        return f"{user_id}"
+    return f"{nickname}({user_id})"
+    
+
+
 # 根据msg_id查找消息
 def find_msg_by_id(msg_id):
     for msg in gdata.msg_list:
@@ -971,27 +1068,31 @@ def find_msg_by_id(msg_id):
             return msg
     return None
 
+# 根据msg_id查找消息并获取描述
+def get_msg_desc_by_id(msg_id: int, with_content: bool):
+    for msg in gdata.msg_list:
+        if str(msg['msg_id']) == str(msg_id):
+            if with_content:
+                text = f"\"{msg['nickname']}({msg['user_id']}): {msg['text_content']}\""
+            else:
+                text = f"{msg['time_id']}"
+            return text
+    return "[未定位消息]"
+
 # 根据time_id查找消息
 def find_msg_by_time_id(time_id):
     for msg in gdata.msg_list:
         if str(msg['time_id']) == str(time_id):
             return msg
     return None
-
-# 根据qq号查询昵称
-def find_nickname(user_id):
-    for msg in reversed(gdata.msg_list):
-        if str(msg['user_id']) == str(user_id):
-            return msg['nickname']
-    return user_id
-
+   
 # 获取faceurl项目中的图片key
 def get_key_from_face_url_item(item):
     return item.get('key', None)
 
 # 获取seg中的图片key
 def get_key_from_image_seg(seg):
-    return get_md5(seg['data']['file_unique'])
+    return get_md5(seg['data'].get('file_unique', seg['data'].get('url', '')))
 
 # 根据seg查找表情名
 def find_face_by_seg(seg):
@@ -1017,8 +1118,8 @@ def find_face_by_name(name):
 # format图片消息
 def format_image_msg(seg, msg_id, seg_ind, clickable=True):
     url = seg['data']['url']
-    if url.startswith('https://gchat.qpic.cn/'):
-        url = url.replace('https', 'http')
+    # if url.startswith('https://gchat.qpic.cn/'):
+    #     url = url.replace('https', 'http')
     is_face = 'subType' in seg['data'] and seg['data']['subType'] == 1
 
     if face_name := find_face_by_seg(seg):
@@ -1029,7 +1130,7 @@ def format_image_msg(seg, msg_id, seg_ind, clickable=True):
         text = "[图片]"
 
     if clickable:
-        return get_image_str(text, msg_id=msg_id, seg_ind=seg_ind)
+        return get_image_str(text, msg_id=msg_id, seg_ind=seg_ind, link=url)
     return text
     
 # 获取第三方平台分享消息
@@ -1157,6 +1258,7 @@ def show_group_list():
     log_box.add_line("群组列表:")
     for i, group in enumerate(gdata.group_list):
         log_box.add_line(f"{i+1}.{group['group_name']}({group['group_id']})")
+    unfold_logbox()
 
 # 添加消息到chatbox
 @require_connected
@@ -1204,95 +1306,135 @@ async def add_msg_to_chatbox(msg, box: TextBox=chat_box):
     box.add_line(f"{time_id_str} {repeat_str} {alias_str}{nickname_str}({qid_str}){admin_str}{special_str}: ")
     msg['focus_pos'] = box.content_len() - 1
 
-    # 内容
-    content = ""
-    for i, seg in enumerate(msg["msg"]):
+
+    async def get_msg_content(i, seg, rich: bool):
+        content = ""
         if seg['type'] == 'text':
             content += seg['data']["text"]
 
         elif seg['type'] == 'at':
-            content += f"@{find_nickname(seg['data']['qq'])}"
+            content += f"@{await get_nickname(seg['data']['qq'])}"
 
         elif seg['type'] == 'image':
-            content += format_image_msg(seg, msg['msg_id'], i, clickable=True)
+            if rich:
+                content += format_image_msg(seg, msg['msg_id'], i, clickable=True)
+            else:
+                content += "[图片]" if seg['data'].get('sub_type') == 0 else "[表情]"
             
         elif seg['type'] == 'face':
             content += f'[QQ表情]'
 
         elif seg['type'] == 'record':
-            if 'url' not in seg['data']:
+            if not rich or 'url' not in seg['data']:
                 content += f'[语音]'
             else:
                 content += get_hyperlink_str("[语音]", seg['data']['url'])
 
         elif seg['type'] == 'json':
-            content += get_json_msg(seg)
+            content += get_json_msg(seg) if rich else "[json消息]"
 
         elif seg['type'] == 'mface':
-            content += get_mface_msg(seg)
+            content += get_mface_msg(seg) if rich else "[表情]"
 
         elif seg['type'] == 'video':
             content += f'[视频]'
         
         elif seg['type'] == 'forward':
-            content += get_button_str("[聊天记录]", open_forward_chat, [gdata.cur_group_id, seg])
+            content += get_button_str("[聊天记录]", open_forward_chat, [gdata.cur_group_id, seg]) if rich else "[聊天记录]"
 
         elif seg['type'] == 'file':
-            content += f'[文件:{seg["data"].get("file")}]'
+            content += f'[文件:{seg["data"].get("file")}]' if rich else "[文件]"
 
         elif seg['type'] == 'reply':
-            if not (rmsg := find_msg_by_id(seg['data']['id'])):
-                content += f'回复(未定位到消息)'
+            if not rich:
+                content += f'(回复)'
+            elif not (rmsg := find_msg_by_id(seg['data']['id'])):
+                content += f'(回复未定位消息)'
             else:
                 reply_btn = get_button_str("回复", locate_to_msg, [rmsg])
                 content += f'{reply_btn} \"{rmsg["nickname"]}({rmsg["user_id"]}): '
                 rcontent = ''
-                for seg in rmsg['msg']:
-                    if seg['type'] == 'text':
-                        rcontent += seg['data']['text']
-
-                    elif seg['type'] == 'at':
-                        rcontent += f"@{find_nickname(seg['data']['qq'])}"
-
-                    elif seg['type'] == 'image':
-                        rcontent += format_image_msg(seg, msg['msg_id'], i, clickable=False)
-
-                    elif seg['type'] == 'face':
-                        rcontent += f'[QQ表情]'
-
-                    elif seg['type'] == 'reply':
-                        rcontent += f'[回复]'
-
-                    elif seg['type'] == 'json':
-                        rcontent += f'[json消息]'
-                    
-                    elif seg['type'] == 'record':
-                        rcontent += f'[语音]'
-
-                    elif seg['type'] == 'mface':
-                        rcontent += get_mface_msg(seg, use_link=False)
-                    
-                    elif seg['type'] == 'video':
-                        rcontent += f'[视频]'
-
-                    elif seg['type'] == 'forward':
-                        rcontent += f'[聊天记录]'
-
-                    elif seg['type'] == 'file':
-                        rcontent += f'[文件]'
-
+                for rseg in rmsg['msg']:
+                    rcontent += await get_msg_content(0, rseg, False)
                 if len(rcontent) > REPLY_MSG_LEN_LIMIT:
                     rcontent = rcontent[:REPLY_MSG_LEN_LIMIT] + '...'
-
                 content += f'{rcontent}'
-                content += '\"\n'
+                content += '\" \n'
         else:
             content += f'[{str(seg)}]'
+        return content
 
+    # 内容
+    content = ""
+    for i, seg in enumerate(msg["msg"]):
+        content += await get_msg_content(i, seg, True)
     box.add_line(content)
+
+    # 纯文本内容用于引用
+    text_content = ""
+    for i, seg in enumerate(msg["msg"]):
+        text_content += await get_msg_content(i, seg, False)
+    text_content = text_content.replace('\n', ' ')
+    if len(text_content) > REPLY_MSG_LEN_LIMIT:
+        text_content = text_content[:REPLY_MSG_LEN_LIMIT] + '...'
+    msg['text_content'] = text_content
 
     if box == chat_box:
         gdata.msg_list.append(msg)
+
+# 添加通知到chatbox
+@require_connected
+async def add_notice_to_chatbox(notice, box: TextBox=chat_box):
+    try:
+        ntype = notice['notice_type']
+        content = notice['content']
+        time_str = datetime.fromtimestamp(int(notice['time'])).strftime('%H:%M:%S')
+
+        text = f"{time_str} - "
+
+        if ntype == 'group_recall':
+            operator_id = content['operator_id']
+            user_id = content['user_id']
+            msg_id = content['message_id']
+            msg = find_msg_by_id(msg_id)
+            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg])
+            like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
+            text += f"{operator_id} 撤回了消息 {button}"
+
+        elif ntype == 'group_msg_emoji_like':
+            likes = content['likes']
+            user_id = content['user_id']
+            msg_id = content['message_id']
+            msg = find_msg_by_id(msg_id)
+            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg])
+            like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
+            for like in likes:
+                count, emoji_id = like['count'], like['emoji_id']
+                like_text += f" {count}个{emoji_id}"
+            text += like_text
+
+        elif ntype == 'notify' and content['sub_type'] == 'poke':
+            user_id = content['user_id']
+            target_id = content['target_id']
+            text += f"{await get_user_desc(user_id)} 戳了戳 {await get_user_desc(target_id)}"
+
+        elif ntype == 'group_increase':
+            user_id = content['user_id']
+            text += f"{await get_user_desc(user_id)} 加入了本群"
+
+        elif ntype == 'group_decrease':
+            user_id = content['user_id']
+            text += f"{await get_user_desc(user_id)} 退出了本群"
+
+        else:
+            return
+
+    except Exception as e:
+        log_box.add_line(f"添加通知 {notice} 到chatbox失败: {e}")
+
+    box.add_line()
+    box.add_line(text)
+
 
 # 初始化群聊消息
 @require_connected
@@ -1302,18 +1444,29 @@ async def init_group_msg():
     chat_box.add_line("消息加载中...")
     log_box.add_line("正在获取群组历史消息...")
     current_group = gdata.cur_group_id
-    msgs = await rpc_get_group_history_msg(gdata.cur_group_id, MSG_HISTORY_LIMIT)
+    msgs, notices = await rpc_get_group_history_msg_and_notice(gdata.cur_group_id, MSG_HISTORY_LIMIT)
     if gdata.cur_group_id != current_group:
         log_box.add_line("群组已切换")
         return
-    log_box.add_line(f"获取到{len(msgs)}条历史消息")
+    log_box.add_line(f"获取到{len(msgs)}条历史消息和{len(notices)}条历史通知")
     chat_box.clear_lines()
-    msgs.sort(key=lambda x: x['time'])
-    for i, msg in enumerate(msgs):
-        if i == len(msgs) - new_msg_count:
+    
+    msg_and_notices = []
+    for msg in msgs:
+        msg_and_notices.append((msg['time'], msg, None))
+    for notice in notices:
+        msg_and_notices.append((notice['time'], None, notice))
+    msg_and_notices.sort(key=lambda x: x[0])
+
+    for i, (_, msg, notice) in enumerate(msg_and_notices):
+        if i == len(msg_and_notices) - new_msg_count:
             chat_box.add_line()
             chat_box.add_line("-------- old messages --------")
-        await add_msg_to_chatbox(msg)
+        if msg:
+            await add_msg_to_chatbox(msg)
+        if notice:
+            await add_notice_to_chatbox(notice)
+
     chat_box.set_focus_pos(chat_box.content_len() - 1)
     
 # 获取新消息
@@ -1321,13 +1474,21 @@ async def init_group_msg():
 async def get_group_new_msg():
     # 获取目前的群的新消息
     if gdata.cur_group_id:
-        new_msgs = await rpc_get_group_new_msg(gdata.cur_group_id)
-        if not new_msgs:
-            return
-        # log_box.add_line(f"获取到新消息: {new_msgs}")
-        new_msgs.sort(key=lambda x: x['time'])
-        for i, msg in enumerate(new_msgs):
-            await add_msg_to_chatbox(msg)
+        new_msg_and_notices = []
+
+        new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(gdata.cur_group_id)
+        for msg in new_msgs:
+            new_msg_and_notices.append((msg['time'], msg, None))
+        for notice in new_notices:
+            new_msg_and_notices.append((notice['time'], None, notice))
+
+        new_msg_and_notices.sort(key=lambda x: x[0])
+
+        for _, msg, notice in new_msg_and_notices:
+            if msg:
+                await add_msg_to_chatbox(msg)
+            if notice:
+                await add_notice_to_chatbox(notice)
 
         # 更新目前群的未读消息数
         gdata.unread_msg[str(gdata.cur_group_id)] = 0
@@ -1337,14 +1498,12 @@ async def get_group_new_msg():
     # 其他群的新消息
     for group in gdata.opened_group:
         if str(group['group_id']) != str(gdata.cur_group_id):
-            new_msgs = await rpc_get_group_new_msg(group['group_id'])
-            if not new_msgs:
-                continue
+            new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(group['group_id'])
 
             # 更新未读消息数
             if str(group['group_id']) not in gdata.unread_msg:
                 gdata.unread_msg[str(group['group_id'])] = 0
-            gdata.unread_msg[str(group['group_id'])] += len(new_msgs)
+            gdata.unread_msg[str(group['group_id'])] += len(new_msgs) + len(new_notices)
 
             for msg in new_msgs:
                 # 检测是否有特别关注的未读消息
@@ -1535,12 +1694,12 @@ async def send_msg(msg):
     
         if not msg: return
 
-        if not is_raw:
+    if not is_raw:
+        if isinstance(msg, str):
             msg = config.get('send_prefix', '') + msg + config.get('send_suffix', '')
-    
-    else:
-        msg = [{'type': 'text', 'data': {'text': config.get('send_prefix', '')}}] \
-            + msg + [{'type': 'text', 'data': {'text': config.get('send_suffix', '')}}]
+        else:
+            msg = [{'type': 'text', 'data': {'text': config.get('send_prefix', '')}}] \
+                + msg + [{'type': 'text', 'data': {'text': config.get('send_suffix', '')}}]
     
     log_box.add_line(f"发送消息到{gdata.cur_group_name}({gdata.cur_group_id}): {limit_str_len(str(msg), 100)}")
     await rpc_send_group_msg_split(gdata.cur_group_id, msg)
@@ -1787,9 +1946,9 @@ async def update_loop():
 
             # 更新tab_bar
             line_group_num = 7
-            if len(tab_bars.contents) == 0:
-                for i in range((len(gdata.opened_group) + line_group_num - 1) // line_group_num):
-                    tab_bars.contents.append((urwid.Columns([]), tab_bars.options()))
+            tab_bars.contents.clear()
+            for i in range((len(gdata.opened_group) + line_group_num - 1) // line_group_num):
+                tab_bars.contents.append((urwid.Columns([]), tab_bars.options()))
 
             cur_group = 0
             for item in tab_bars.contents:
@@ -1896,6 +2055,7 @@ def global_keypress(key):
 if __name__ == '__main__':
     try:
         init_data_by_file_db()
+        _load_user_nickname_cache()
         aloop = asyncio.get_event_loop()
         ev_loop = urwid.AsyncioEventLoop(loop=aloop)
         loop = urwid.MainLoop(layout, PALLETE, unhandled_input=global_keypress, event_loop=ev_loop)
@@ -1908,4 +2068,10 @@ if __name__ == '__main__':
         pass
     except urwid.ExitMainLoop:
         pass
+    finally:
+        try:
+            asyncio.run(session.close())
+            _save_user_nickname_cache()
+        except:
+            pass
     print('\033[H\033[J', end='')

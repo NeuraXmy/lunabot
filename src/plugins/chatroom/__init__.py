@@ -1,5 +1,5 @@
-from ..record.sql import query_recent_msg
-from ..record import before_record_hook
+from ..record.sql import query_recent_msg, query_notice_by_range
+from ..record import before_record_hook, before_record_notice_hook
 from ..utils import *
 from ..utils.rpc import *
 
@@ -8,10 +8,15 @@ config = Config('chatroom')
 logger = get_logger("Chatroom")
 file_db = get_file_db("data/chatroom/db.json", logger)
 
+
 def process_msg(msg):
     if isinstance(msg['time'], datetime):
         msg['time'] = msg['time'].timestamp()
-    pass
+
+def process_notice(notice):
+    if isinstance(notice['time'], datetime):
+        notice['time'] = notice['time'].timestamp()
+
 
 def get_md5(s):
     import hashlib
@@ -23,6 +28,7 @@ def get_md5(s):
 
 # 为每个客户端分别存储的新消息
 message_pool = {}
+notice_pool = {}
 
 # 记录新消息
 @before_record_hook
@@ -43,16 +49,29 @@ async def record_new_message(bot: Bot, event: MessageEvent):
             'msg': get_msg(event),
         })
 
+# 记录新通知
+@before_record_notice_hook
+async def record_new_notice(bot: Bot, notice: dict):
+    if not (group_id := notice.get('group_id')): return
+    for cid, group_notices in notice_pool.items():
+        if group_id not in group_notices:
+            group_notices[group_id] = []
+        group_notices[group_id].append(notice)
+
+
 # ------------------------------ RPC Handler ------------------------------ #
         
 RPC_SERVICE = 'chatroom'
 
 def on_connect(session: RpcSession):
     message_pool[session.id] = {}
+    notice_pool[session.id] = {}
 
 def on_disconnect(session: RpcSession):
     if session.id in message_pool:
         del message_pool[session.id]
+    if session.id in notice_pool:
+        del notice_pool[session.id]
 
 start_rpc_service(
     host=config.get('host'),
@@ -87,6 +106,14 @@ async def handle_get_group(cid, group_id):
     bot = await aget_group_bot(group_id, raise_exc=True)
     return await get_group(bot, group_id)
 
+# 获取多个群成员昵称
+@rpc_method(RPC_SERVICE, 'get_group_member_names')
+async def handle_get_group_member_names(cid, group_id, user_ids):
+    return [
+        await get_group_member_name(group_id, user_id)
+        for user_id in user_ids
+    ]
+
 # 发送群消息
 @rpc_method(RPC_SERVICE, 'send_group_msg')
 async def handle_send_group_msg(cid, group_id, message):
@@ -96,24 +123,36 @@ async def handle_send_group_msg(cid, group_id, message):
     return await bot.send_group_msg(group_id=int(group_id), message=message)
 
 # 从数据库获取群聊天记录
-@rpc_method(RPC_SERVICE, 'get_group_history_msg')
-async def handle_get_group_msg(cid, group_id, limit):
+@rpc_method(RPC_SERVICE, 'get_group_history_msg_and_notice')
+async def handle_get_group_history_msg_and_notice(cid, group_id, limit):
     msgs = await query_recent_msg(group_id, limit)
+    min_time = min(msg['time'] for msg in msgs)
     for msg in msgs:
         process_msg(msg)
-    return msgs
+    notices = await query_notice_by_range(group_id, min_time, None)
+    for notice in notices:
+        process_notice(notice)
+    return msgs, notices
 
 # 获取群新消息，获取后清空
-@rpc_method(RPC_SERVICE, 'get_group_new_msg')
-async def handle_get_group_new_msg(cid, group_id):
+@rpc_method(RPC_SERVICE, 'get_group_new_msg_and_notice')
+async def handle_get_group_new_msg_and_notice(cid, group_id):
     group_id = int(group_id)
     if group_id not in message_pool[cid]:
-        return []
-    new_msg = message_pool[cid][group_id]
-    message_pool[cid][group_id] = []
-    for msg in new_msg:
-        process_msg(msg)
-    return new_msg
+        new_msg = []
+    else:
+        new_msg = message_pool[cid][group_id]
+        message_pool[cid][group_id] = []
+        for msg in new_msg:
+            process_msg(msg)
+    if group_id not in notice_pool[cid]:
+        new_notice = []
+    else:
+        new_notice = notice_pool[cid][group_id]
+        notice_pool[cid][group_id] = []
+        for notice in new_notice:
+            process_notice(notice)
+    return new_msg, new_notice
 
 # 获取客户端数据
 @rpc_method(RPC_SERVICE, 'get_client_data')
@@ -197,3 +236,4 @@ async def handle_send_group_msg_split(cid, group_id, md5, is_str):
         message = Message(message)
     bot = await aget_group_bot(group_id, raise_exc=True)
     return await bot.send_group_msg(group_id=int(group_id), message=message)
+

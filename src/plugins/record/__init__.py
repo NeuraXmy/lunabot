@@ -47,6 +47,7 @@ def simplify_msg(msg):
 
 # 待插入数据库消息缓存
 msgs_to_insert: list[dict] = []
+notices_to_insert: list[dict] = []
 
 # 记录消息
 async def record_message(bot: Bot, event: GroupMessageEvent):
@@ -126,6 +127,14 @@ async def insert_msg_task():
     finally:
         msgs_to_insert.clear()
 
+    try:
+        if notices_to_insert:
+            await insert_notices(notices_to_insert)
+    except Exception as e:
+        logger.print_exc(f"插入 {len(notices_to_insert)} 条通知到数据库失败")
+    finally:
+        notices_to_insert.clear()
+
 # 记录消息
 add = on_message(block=False, priority=-1)
 @add.handle()
@@ -203,7 +212,6 @@ async def _(ctx: HandlerContext):
         file_db.set('private_forward_list', private_forward_list)
         return await ctx.asend_reply_msg("私聊转发已开启")
 
-
 # 私聊转发hook
 @before_record_hook
 async def private_forward_hook(bot: Bot, event: MessageEvent):
@@ -220,6 +228,19 @@ async def private_forward_hook(bot: Bot, event: MessageEvent):
         await send_private_msg_by_bot(forward_user_id, msg)
 
 
+
+# 记录事件消息前的钩子
+before_record_notice_hook_funcs = []
+def before_record_notice_hook(func):
+    before_record_notice_hook_funcs.append(func)
+    return func
+
+# 记录事件消息后的钩子
+after_record_notice_hook_funcs = []
+def after_record_notice_hook(func):
+    after_record_notice_hook_funcs.append(func)
+    return func
+
 # log各种事件消息
 misc_notice_log = on_notice(block=False)
 @misc_notice_log.handle()
@@ -227,16 +248,83 @@ async def _(bot: Bot, event: NoticeEvent):
     # 群消息撤回
     if event.notice_type == 'group_recall':
         logger.info(f"群 {event.group_id} 的用户 {event.operator_id} 撤回了用户 {event.user_id} 发送的消息 {event.message_id}")
+        content = dict(
+            operator_id=event.operator_id,
+            user_id=event.user_id,
+            message_id=event.message_id,
+        )
+
     # 好友消息撤回
     if event.notice_type == 'friend_recall':
         logger.info(f"用户 {event.user_id} 撤回了自己的私聊消息 {event.message_id}")
+        content = dict(
+            user_id=event.user_id,
+            message_id=event.message_id,
+        )
+        
     # 群消息点赞
     if event.notice_type == 'group_msg_emoji_like':
         for like in event.likes:
             logger.info(f"群 {event.group_id} 的用户 {event.user_id} 给消息 {event.message_id} 回应了 {like['count']} 个emoji {like['emoji_id']}")
+        content = dict(
+            user_id=event.user_id,
+            message_id=event.message_id,
+            likes=event.likes,
+        )
+
     # 群戳一戳
     if event.notice_type == 'notify' and event.sub_type == 'poke':
         logger.info(f"群 {event.group_id} 的用户 {event.user_id} 戳了用户 {event.target_id}")
+        content = dict(
+            user_id=event.user_id,
+            target_id=event.target_id,
+        )
+
+    # 入群
+    if event.notice_type == 'group_increase':
+        logger.info(f"群 {event.group_id} 的用户 {event.user_id} 加入了群")
+        content = dict(
+            user_id=event.user_id,
+            group_id=event.group_id,
+        )
+
+    # 退群
+    if event.notice_type == 'group_decrease':
+        logger.info(f"群 {event.group_id} 的用户 {event.user_id} 退出了群")
+        content = dict(
+            user_id=event.user_id,
+            group_id=event.group_id,
+        )
+
+    if hasattr(event, 'sub_type') and event.sub_type:
+        content['sub_type'] = event.sub_type
+
+    notice_data = dict(
+        group_id=event.group_id if hasattr(event, 'group_id') and event.group_id else 0,
+        time=datetime.fromtimestamp(event.time),
+        notice_type=event.notice_type,
+        content=content,
+    )
+
+    # 记录前hook（同步）
+    before_hook_tasks = []
+    for hook in before_record_notice_hook_funcs:
+        async def run_before_hook(hook, bot, notice_data):
+            try: await hook(bot, notice_data)
+            except: logger.print_exc(f"记录事件消息前hook {hook.__name__} 执行失败")
+        before_hook_tasks.append(run_before_hook(hook, bot, notice_data))
+    await asyncio.gather(*before_hook_tasks)
+
+    # 记录
+    notices_to_insert.append(notice_data)
+
+    # 记录后hook（异步）
+    for hook in after_record_notice_hook_funcs:
+        async def run_after_hook(hook, bot, notice_data):
+            try: await hook(bot, notice_data)
+            except: logger.print_exc(f"记录事件消息后hook {hook.__name__} 执行失败")
+        asyncio.create_task(run_after_hook(hook, bot, notice_data))
+
 
 
 # 查询指令历史记录

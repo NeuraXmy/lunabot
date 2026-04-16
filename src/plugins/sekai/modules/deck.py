@@ -299,14 +299,12 @@ async def extract_target_event_or_simulate_event(
     args: str,
     options: DeckRecommendOptions,
 ) -> str:
-    # 匹配模拟WL活动（角色名+wl1 / wl2）
-    for turn in (1, 2):
+    # 匹配模拟WL活动（角色名+wl1 / wl2 / wl3）
+    for turn in (1, 2, 3):
         if f"wl{turn}" in args:
             for nickname, cid in get_character_nickname_data().nickname_ids:
                 if nickname in args:
                     args = args.replace(f"wl{turn}", "", 1).replace(nickname, "", 1).strip()
-                    unit = get_unit_by_chara_id(cid)
-                    options.event_unit = unit
                     options.world_bloom_event_turn = turn
                     options.world_bloom_character_id = cid
                     return args
