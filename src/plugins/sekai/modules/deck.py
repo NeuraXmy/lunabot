@@ -1502,10 +1502,12 @@ async def compose_deck_recommend_image(
     is_deck_fixed = options.fixed_cards and len(options.fixed_cards) == 5 or use_current_deck
     if is_deck_fixed:
         options.algorithm = "dfs"
-        profile['userCards'] = [
-            uc for uc in profile['userCards']
-            if uc['cardId'] in options.fixed_cards
-        ]
+        # wl需要保留其他卡作支援
+        if not is_wl:
+            profile['userCards'] = [
+                uc for uc in profile['userCards']
+                if uc['cardId'] in options.fixed_cards
+            ]
 
     # 检查是否在未使用固定队伍情况下指定技能顺序
     if not is_deck_fixed:
