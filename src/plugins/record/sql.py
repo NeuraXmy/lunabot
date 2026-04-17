@@ -245,7 +245,7 @@ async def insert_notices(notices: list):
         '''
         values = []
         for notice in notices:
-            time = notice['time'].timestamp()
+            time = notice['time']
             notice_type = notice['notice_type']
             content = dumps_json(notice['content'])
             values.append((time, notice_type, content))
