@@ -190,11 +190,11 @@ async def extract_target_event(
 
     # 解析WL 章节序号或角色名
     chapter_id, chapter_nickname = None, None
-    for i in range(1, 10):
-        if f"wl{i}" in args:
-            chapter_id = i
-            wl_matched_texts.append(f"wl{i}")
-            break
+    # for i in range(1, 10):
+    #     if f"wl{i}" in args:
+    #         chapter_id = i
+    #         wl_matched_texts.append(f"wl{i}")
+    #         break
         
     for nickname, cid in get_character_nickname_data().nickname_ids:
         if nickname in args:
@@ -1615,12 +1615,23 @@ async def compose_deck_recommend_image(
     # 还原profile避免画头像问题
     profile['userCards'] = original_usercards
 
+    def get_challenge_deck_num(cid: int):
+        item = find_by(profile.get('userChallengeLiveSoloDecks', []), 'characterId', cid)
+        if not item: return 0
+        for i in (5, 4, 3, 2, 1):
+            if item.get(f'support{i-1}'):
+                return i
+        return 0
+
     # 准备批次组卡参数
     all_options = []
     if recommend_type == "challenge_all":
         # 挑战组卡没有指定角色情况下，每角色组1个最强
         assert_and_reply(not music_compare, f"挑战组卡必须指定一个角色才能进行歌曲比较")
         for cid in range(1, 26 + 1):
+            # if not (deck_num := get_challenge_deck_num(cid)):
+            #     continue 
+            # options.member = deck_num
             options.challenge_live_character_id = cid
             options.limit = 1
             all_options.append(DeckRecommendOptions(options))
@@ -1634,6 +1645,10 @@ async def compose_deck_recommend_image(
             all_options.append(DeckRecommendOptions(options))
     else:
         # 正常组卡
+        # if recommend_type == "challenge":
+        #     deck_num = get_challenge_deck_num(options.challenge_live_character_id)
+        #     assert_and_reply(deck_num, f"你还未解锁指定角色的挑战组卡")
+        #     options.member = deck_num
         all_options = [options]
 
     # 调用组卡并合并批次结果
