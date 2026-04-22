@@ -245,6 +245,8 @@ def after_record_notice_hook(func):
 misc_notice_log = on_notice(block=False)
 @misc_notice_log.handle()
 async def _(bot: Bot, event: NoticeEvent):
+    content = None
+
     # 群消息撤回
     if event.notice_type == 'group_recall':
         logger.info(f"群 {event.group_id} 的用户 {event.operator_id} 撤回了用户 {event.user_id} 发送的消息 {event.message_id}")
@@ -295,6 +297,9 @@ async def _(bot: Bot, event: NoticeEvent):
             user_id=event.user_id,
             group_id=event.group_id,
         )
+
+    if not content:
+        return
 
     if hasattr(event, 'sub_type') and event.sub_type:
         content['sub_type'] = event.sub_type

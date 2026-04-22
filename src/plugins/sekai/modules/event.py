@@ -78,6 +78,8 @@ class EventListFilter:
     banner_cid: int = None
     year: int = None
     leak: bool = None
+    page: int = -1
+    page_size: int = 40
 
 
 # ======================= 处理逻辑 ======================= #
@@ -357,14 +359,30 @@ async def compose_event_list_image(ctx: SekaiHandlerContext, filter: EventListFi
 
     assert_and_reply(filtered_details, "没有符合筛选条件的活动")
 
-    row_count = math.ceil(math.sqrt(len(filtered_details)))
+    page_num = math.ceil(len(filtered_details) / filter.page_size)
+    # direction = 'start' if filter.page > 0 else 'end'
+    direction = 'end'
+    page_index = filter.page if filter.page > 0 else page_num + filter.page + 1
+    assert_and_reply(0 < page_index <= page_num, f"查询到的结果只有{page_num}页")
+    if direction == 'start':
+        start_index = (page_index - 1) * filter.page_size
+        end_index = start_index + filter.page_size
+        filtered_details = filtered_details[start_index:end_index]
+    else:
+        filtered_details = list(reversed(filtered_details))
+        start_index = (page_num - page_index) * filter.page_size
+        end_index = start_index + filter.page_size
+        filtered_details = filtered_details[start_index:end_index]
+        filtered_details = list(reversed(filtered_details))
 
+    row_count = math.ceil(math.sqrt(len(filtered_details) / 40.0) * 8.0)
+    
     style1 = TextStyle(font=DEFAULT_HEAVY_FONT, size=10, color=(50, 50, 50))
     style2 = TextStyle(font=DEFAULT_FONT, size=10, color=(70, 70, 70))
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_padding(0).set_sep(4).set_content_align('lt').set_item_align('lt'):
             TextBox(
-                f"活动按时间顺序排列，黄色为当期活动，灰色为过去活动",
+                f"按时间排序 第{page_index}/{page_num}页 (使用\"p页码\"查看其他页)",
                 TextStyle(font=DEFAULT_FONT, size=12, color=(0, 0, 100))
             ).set_bg(roundrect_bg(radius=4)).set_padding(4)
             with Grid(row_count=row_count, vertical=True).set_sep(8, 2).set_item_align('lt').set_content_align('lt'):
@@ -397,18 +415,19 @@ async def compose_event_list_image(ctx: SekaiHandlerContext, filter: EventListFi
     add_watermark(canvas)
 
     # 缓存无筛选的活动列表图片
-    cache_key = None
-    if not any([
-        filter.attr, 
-        filter.event_type, 
-        filter.unit, 
-        filter.cids, 
-        filter.banner_cid, 
-        filter.year
-    ]):
-        cache_key = f"{ctx.region}_events"
+    # cache_key = None
+    # if not any([
+    #     filter.attr, 
+    #     filter.event_type, 
+    #     filter.unit, 
+    #     filter.cids, 
+    #     filter.banner_cid, 
+    #     filter.year
+    # ]):
+    #     cache_key = f"{ctx.region}_events"
+    # return await canvas.get_img(cache_key=cache_key)
 
-    return await canvas.get_img(cache_key=cache_key)
+    return await canvas.get_img()
 
 # 根据"昵称箱数"（比如saki1）获取活动，不存在返回None
 async def get_event_by_ban_name(ctx: SekaiHandlerContext, ban_name: str) -> Optional[dict]:
@@ -1047,6 +1066,12 @@ async def _(ctx: SekaiHandlerContext):
         if 'leak' in args:
             filter.leak = True
             args = args.replace('leak', '', 1).strip()
+
+        # 匹配p页码
+        page_match = re.search(r"p(\d+)", args)
+        if page_match:
+            filter.page = int(page_match.group(1))
+            args = args.replace(page_match.group(0), '', 1).strip()
 
         filter.year, args = extract_year(args)
         filter.attr, args = extract_card_attr(args)

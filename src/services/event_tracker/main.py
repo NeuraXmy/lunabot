@@ -139,7 +139,7 @@ class EventTracker:
         debug(f"[{self.region.upper()}]", *args, **kwargs)
 
 
-    @retry(wait=wait_fixed(3), stop=stop_after_attempt(3), reraise=True)
+    @retry(wait=wait_fixed(2), stop=stop_after_attempt(1), reraise=True)
     async def request_rankings(self, eid: int, url: str) -> tuple[dict, float]:
         """
         请求榜线数据，返回 (数据，耗时)
