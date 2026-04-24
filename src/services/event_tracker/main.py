@@ -270,12 +270,14 @@ class EventTracker:
                 while datetime.now() < next_time:
                     await asyncio.sleep(0.5)
 
+                need_record = self.region in config.get('sk.record_regions')
                 need_high_res = check_region_need_high_res(self.region)
 
                 start = datetime.now()
                 is_high_res = need_high_res and datetime.now() < next_record_time
 
-                result = await self.update_region_ranking_task(is_high_res)
+                if need_record:
+                    result = await self.update_region_ranking_task(is_high_res)
 
                 now = datetime.now()
                 if not is_high_res:
@@ -286,11 +288,12 @@ class EventTracker:
                     next_highres_record_time = datetime.max
                 next_time = min(next_record_time, next_highres_record_time)
 
-                log_msg = f"完成{'高精度' if is_high_res else ''}更新"
-                log_msg += f" | {(now - start).total_seconds():.2f}s | next: {next_time.strftime('%H:%M:%S')} | req: {result['request_time']:.2f}s"
-                for insert_info in result.get('inserts', []):
-                    log_msg += f" | event{insert_info['event_id']} +{insert_info['insert_num']} ({insert_info['cost_time']:.2f}s)"
-                self.info(log_msg)
+                if need_record:
+                    log_msg = f"完成{'高精度' if is_high_res else ''}更新"
+                    log_msg += f" | {(now - start).total_seconds():.2f}s | next: {next_time.strftime('%H:%M:%S')} | req: {result['request_time']:.2f}s"
+                    for insert_info in result.get('inserts', []):
+                        log_msg += f" | event{insert_info['event_id']} +{insert_info['insert_num']} ({insert_info['cost_time']:.2f}s)"
+                    self.info(log_msg)
 
             except asyncio.CancelledError:
                 break

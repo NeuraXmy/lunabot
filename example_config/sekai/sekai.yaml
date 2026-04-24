@@ -171,6 +171,13 @@ mysekai:
       - material_174~203
 
 sk:
+  record_regions:
+    - jp
+    - en
+    - tw
+    - kr
+    - cn
+
   record_interval_seconds: 60
   high_res_record:  # 高精度榜线记录
     interval_seconds: 10
