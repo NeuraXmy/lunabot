@@ -985,7 +985,7 @@ async def init_data_by_server():
 
 
 
-USER_NICKNAME_UPDATE_INTERVAL = timedelta(hours=1)
+USER_NICKNAME_UPDATE_INTERVAL = timedelta(days=1)
 USER_NICKNAME_SAVE_INTERVAL = timedelta(hours=1)
 user_nickname_cache: dict[tuple[int, int], tuple[str, datetime]] = {}
 user_nickname_cache_last_save_time = datetime.now()
@@ -1399,7 +1399,7 @@ async def add_notice_to_chatbox(notice, box: TextBox=chat_box):
             msg = find_msg_by_id(msg_id)
             button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg])
             like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
-            text += f"{operator_id} 撤回了消息 {button}"
+            text += f"{await get_user_desc(operator_id)} 撤回了消息 {button}"
 
         elif ntype == 'group_msg_emoji_like':
             likes = content['likes']
@@ -1444,7 +1444,7 @@ async def init_group_msg():
     chat_box.add_line("消息加载中...")
     log_box.add_line("正在获取群组历史消息...")
     current_group = gdata.cur_group_id
-    msgs, notices = await rpc_get_group_history_msg_and_notice(gdata.cur_group_id, MSG_HISTORY_LIMIT)
+    msgs, notices = await rpc_get_group_history_msg_and_notice(gdata.cur_group_id, MSG_HISTORY_LIMIT) or ([], [])
     if gdata.cur_group_id != current_group:
         log_box.add_line("群组已切换")
         return
@@ -1476,7 +1476,7 @@ async def get_group_new_msg():
     if gdata.cur_group_id:
         new_msg_and_notices = []
 
-        new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(gdata.cur_group_id)
+        new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(gdata.cur_group_id) or ([], [])
         for msg in new_msgs:
             new_msg_and_notices.append((msg['time'], msg, None))
         for notice in new_notices:
@@ -1498,7 +1498,7 @@ async def get_group_new_msg():
     # 其他群的新消息
     for group in gdata.opened_group:
         if str(group['group_id']) != str(gdata.cur_group_id):
-            new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(group['group_id'])
+            new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(group['group_id']) or ([], [])
 
             # 更新未读消息数
             if str(group['group_id']) not in gdata.unread_msg:
@@ -1867,6 +1867,7 @@ async def cmd_loop():
 
             elif cmd == '/clientdata':
                 data = await rpc_get_client_data(CLIENT_NAME)
+                assert data is not None, "获取客户端数据失败"
                 save_path = "client_data.json"
                 log_box.add_line(f"获取客户端数据到{save_path}")
                 with open(save_path, 'w', encoding='utf-8') as f:

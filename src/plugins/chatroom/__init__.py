@@ -109,10 +109,14 @@ async def handle_get_group(cid, group_id):
 # 获取多个群成员昵称
 @rpc_method(RPC_SERVICE, 'get_group_member_names')
 async def handle_get_group_member_names(cid, group_id, user_ids):
-    return [
-        await get_group_member_name(group_id, user_id)
-        for user_id in user_ids
-    ]
+    names = []
+    for uid in user_ids:
+        try:
+            name = await get_group_member_name(group_id, uid)
+        except Exception as e:
+            name = None
+        names.append(name)
+    return names
 
 # 发送群消息
 @rpc_method(RPC_SERVICE, 'send_group_msg')

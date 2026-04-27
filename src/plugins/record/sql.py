@@ -233,6 +233,9 @@ async def insert_notice(group_id: int, time: datetime, notice_type: str, content
 
 # 插入多条通知到通知表
 async def insert_notices(notices: list):
+    for notice in notices:
+        if isinstance(notice['time'], datetime):
+            notice['time'] = notice['time'].timestamp()
     group_id_notices = {}
     for notice in notices:
         group_id = notice['group_id']
