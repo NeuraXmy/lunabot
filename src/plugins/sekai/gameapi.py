@@ -18,6 +18,7 @@ class GameApiConfig:
     create_account_api_url: Optional[str] = None
     ad_result_update_time_api_url: Optional[str] = None
     ad_result_api_url: Optional[str] = None
+    custom_music_score_api_url: Optional[str] = None
 
 
 # 获取游戏api相关配置

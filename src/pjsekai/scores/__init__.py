@@ -8,6 +8,7 @@ from .notes import *
 from .types import *
 
 from .score import *
+from .score_json import *
 from .drawing import *
 from .rebase import *
 from .lyric import *

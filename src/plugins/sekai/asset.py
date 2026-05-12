@@ -566,6 +566,9 @@ class RegionMasterDataCollection:
         self.bonds                                                          = RegionMasterDataWrapper(region, "bonds")
         self.levels                                                         = RegionMasterDataWrapper(region, "levels")
         self.character_mission_v2_parameter_groups                          = RegionMasterDataWrapper(region, "characterMissionV2ParameterGroups")
+        self.custom_music_score_official_creators                           = RegionMasterDataWrapper(region, "customMusicScoreOfficialCreators")
+        self.custom_music_score_official_creator_profiles                   = RegionMasterDataWrapper(region, "customMusicScoreOfficialCreatorProfiles")
+        self.custom_music_score_tags                                        = RegionMasterDataWrapper(region, "customMusicScoreTags")
 
     async def get(self, name: str):
         wrapper = RegionMasterDataWrapper(self._region, name)
@@ -600,6 +603,7 @@ MasterDataManager.set_index_keys("areaItemLevels", ['areaItemId'])
 MasterDataManager.set_index_keys("limitedTimeMusics", ['id', 'musicId'])
 MasterDataManager.set_index_keys("levels", ['id', 'levelType'])
 MasterDataManager.set_index_keys("eventMusics", ['id', 'eventId'])
+MasterDataManager.set_index_keys("customMusicScoreOfficialCreators", ['id', 'scoreId'])
 
 MasterDataManager.set_sort_keys('events', ['startAt'])
 
@@ -729,7 +733,7 @@ DEFAULT_RIP_ASSET_DIR = f"{SEKAI_ASSET_DIR}/rip"
 DEFAULT_GET_RIP_ASSET_TIMEOUT_CFG = asset_config.item('default_rip_asset_download_timeout')
 RIP_IMG_CACHE_MAX_RES_CFG = asset_config.item('rip_img_cache_max_res')
 
-ONDEMAND_PREFIXES = ['event', 'gacha', 'music/long', 'mysekai', 'virtual_live']
+ONDEMAND_PREFIXES = ['event', 'gacha', 'music/long', 'mysekai', 'virtual_live', 'score_maker']
 STARTAPP_PREFIXES = ['bonds_honor', 'honor', 'thumbnail', 'character', 'music', 'rank_live', 'stamp', 'home/banner', 'player_frame', 'areaitem']
 
 def sekai_best_url_map(url: str) -> str:

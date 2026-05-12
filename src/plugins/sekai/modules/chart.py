@@ -4,7 +4,9 @@ from ..handler import *
 from ..asset import *
 from ..draw import *
 from .music import *
+from ..gameapi import *
 from src.pjsekai import scores as pjsekai_scores
+import gzip
 
 # ======================= 处理逻辑 ======================= #
 
@@ -135,20 +137,122 @@ async def generate_music_chart(
         return img
 
 
+# 生成自制谱图片
+async def generate_custom_music_score_chart(
+    ctx: SekaiHandlerContext, 
+    custom_music_score_id: str, 
+    style_sheet: str = 'black',
+    need_reply: bool = True,
+) -> Image.Image:
+    assert get_gameapi_config(ctx).custom_music_score_api_url, '不支持该区服的自制谱查询'
+    url = get_gameapi_config(ctx).custom_music_score_api_url.format(custom_music_score_id=custom_music_score_id)
+    data = await request_gameapi(url + '?with_chart=1')
+    assert_and_reply(data, f'找不到自制谱\"{custom_music_score_id}\"')
+
+    chart_data = data['chart']
+    if not chart_data:
+        # 官方自制谱
+        score_type = '官方'
+        score_info = await ctx.md.custom_music_score_official_creators.find_by('scoreId', custom_music_score_id)
+        assert_and_reply(score_info, f'找不到官方自制谱\"{custom_music_score_id}\"')
+        creator_info = await ctx.md.custom_music_score_official_creator_profiles.find_by('id', score_info['customMusicScoreOfficialCreatorProfileId'])
+
+        music_id = score_info['musicId']
+        usre_id = None
+        user_name = creator_info['name']
+        diff = score_info['musicDifficultyType']
+        level = score_info['playLevel']
+        desc = score_info['description']
+        publish_at = datetime.fromtimestamp(score_info['publishedStartAt'] / 1000)
+
+        chart_bytes = await ctx.rip.get_asset(f"score_maker/custom_score/{custom_music_score_id}/full")
+        b64_text = chart_bytes.decode('ascii').strip()
+        chart_json_bytes = gzip.decompress(base64.b64decode(b64_text))
+        chart_data = loads_json(chart_json_bytes.decode('utf-8'))
+
+    else:
+        # 玩家自制谱
+        score_type = '玩家'
+
+        music_id = data['musicId']
+        usre_id = data['userId']
+        user_name = data['userName']
+        diff = data['musicDifficultyType']
+        level = data['playLevel']
+        desc = data['description']
+        publish_at = datetime.fromtimestamp(data['publishedAt'] / 1000)
+
+    review_count = data['reviewCount']
+    play_count = data['playCount']
+    fc_rate = data['fullComboRate']
+
+    music = await ctx.md.musics.find_by_id(music_id)
+    assert_and_reply(music, f'曲目 {music_id} 不存在')
+    music_title = music['title']
+    cn_title = await get_music_trans_title(music_id, 'cn', None)
+    if cn_title:
+        music_title += f'({cn_title})'
+    asset_name = music['assetbundleName']
+    jacket = await ctx.rip.img(f"music/jacket/{asset_name}_rip/{asset_name}.png")
+    jacket = get_image_b64(jacket)
+
+    logger.info(f'生成{score_type}自制谱图片 id={custom_music_score_id}')
+    if need_reply:
+        await ctx.asend_reply_msg(f'正在生成【{ctx.region.upper()}-{music_id}】{score_type}自制谱 by {user_name} 的图片...')
+
+    note_host = os.path.abspath(f'{CHART_ASSET_DIR}/notes')
+
+    with TempFilePath('svg') as svg_path:
+        def get_svg(style_sheet):
+            score = pjsekai_scores.ScoreJson.load(chart_data)
+            score.meta = pjsekai_scores.score.Meta(
+                title=f"[{ctx.region.upper()}-{music_id}] {score_type}自制谱 by {user_name} ({publish_at.strftime('%Y-%m-%d')})",
+                artist=None,
+                difficulty=diff,
+                playlevel=str(level),
+                jacket=jacket,
+                songid=str(music_id),
+                subtitle=f"{custom_music_score_id} | Review: {review_count} Play: {play_count} FC: {fc_rate:.1f}% | “{desc}”"
+            )
+            style_sheet = Path(f'{CHART_CSS_DIR}/{style_sheet}.css').read_text()
+            drawing = pjsekai_scores.Drawing(
+                score=score,
+                style_sheet=style_sheet,
+                note_host=f'file://{note_host}',
+                target_segment_seconds=config.get('chart.target_segment_seconds'),
+            )
+            drawing.svg().saveas(svg_path)
+        await run_in_pool(get_svg, style_sheet)
+
+        # 渲染svg
+        img = await download_and_convert_svg(f"file://{os.path.abspath(svg_path)}")
+
+        MAX_RES = config.get('chart.max_resolution')
+        if img.size[0] * img.size[1] > MAX_RES[0] * MAX_RES[1]:
+            img = resize_keep_ratio(img, max_size=MAX_RES[0] * MAX_RES[1], mode='wxh')
+        logger.info(f'生成{score_type}自制谱图片 id={custom_music_score_id} 完成')
+
+        return img
+
+
 # ======================= 指令处理 ======================= #
 
 # 谱面查询
 pjsk_chart = SekaiCmdHandler([
     "/pjsk chart",
     "/谱面查询", "/铺面查询", "/谱面预览", "/铺面预览", "/谱面", "/铺面", "/查谱面", "/查铺面", "/查谱",
-    "/技能预览", 
+    "/技能预览", "/自制谱预览", "/自制谱面预览", "/自制谱", "/自制铺预览", "/自制铺面预览", "/自制铺",
 ])
 pjsk_chart.check_cdrate(cd).check_wblist(gbl)
 @pjsk_chart.handle()
 async def _(ctx: SekaiHandlerContext):
     query = ctx.get_args().strip()
     assert_and_reply(query, MUSIC_SEARCH_HELP)
-    
+
+    if len(query) > 20 and all(c.isascii() and (c.isalnum() or c in '-_') for c in query):
+        chart_image = await generate_custom_music_score_chart(ctx, query, need_reply=False)
+        return await ctx.asend_reply_msg(await get_image_cq(chart_image, low_quality=True))
+
     refresh = False
     if 'refresh' in query:
         refresh = True
@@ -168,7 +272,8 @@ async def _(ctx: SekaiHandlerContext):
                 refresh=refresh, 
                 use_cache=True,
                 style_sheet=config.get('chart.style_sheet_name'),
-                skill=skill
+                skill=skill,
+                need_reply=False,
             ),
             low_quality=True,
         )
