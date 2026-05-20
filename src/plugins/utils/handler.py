@@ -1844,7 +1844,7 @@ class HandlerContext:
     user_id: int = None
     group_id: int = None
     logger: Logger = None
-    block_ids: List[str] = field(default_factory=list)
+    lock_ids: List[str] = field(default_factory=list)
 
     # --------------------------  数据获取 -------------------------- #
 
@@ -1994,22 +1994,56 @@ class HandlerContext:
 
     # -------------------------- 其他 -------------------------- # 
 
-    async def block(self, block_id: str = "", timeout: int = 3 * 60, err_msg: str = None):
+    async def add_lock(self, lock_id: str = "", timeout: int = 3 * 60, err_msg: str = None):
         """
-        遇到相同block_id调用时阻塞当前指令，超时timeout秒后抛出ReplyException
+        遇到相同lock_id调用时阻塞当前指令，超时timeout秒后抛出ReplyException
         """
-        block_id = str(block_id)
+        lock_id = str(lock_id)
         block_start_time = datetime.now()
         while True:
-            if block_id not in self.handler.block_set:
+            if lock_id not in self.handler.lock_set:
                 break
             if (datetime.now() - block_start_time).seconds > timeout:
                 if err_msg is None:
-                    err_msg = f'指令执行繁忙(block_id={block_id})，请稍后再试'
+                    err_msg = f'指令执行繁忙(block_id={lock_id})，请稍后再试'
                 raise ReplyException(err_msg)
             await asyncio.sleep(1)
-        self.handler.block_set.add(block_id)
-        self.block_ids.append(block_id)
+        self.handler.lock_set.add(lock_id)
+        self.lock_ids.append(lock_id)
+
+    async def free_lock(self, lock_id: str = ""):
+        """
+        释放lock_id，如果lock_id为空则释放所有lock_id
+        """
+        if lock_id:
+            self.handler.lock_set.discard(lock_id)
+            self.lock_ids.remove(lock_id)
+        else:
+            self.handler.lock_set.clear()
+
+    def lock(self, lock_id: str = "", timeout: int = 3 * 60, err_msg: str = None):
+        """
+        阻塞当前指令，超时timeout秒后抛出ReplyException
+        """
+        return ContextBlockManager(self, lock_id, timeout, err_msg)
+
+
+class ContextBlockManager:
+    """
+    上下文阻塞管理器，用于管理上下文中的阻塞
+    """
+    def __init__(self, ctx: HandlerContext, block_id: str = "", timeout: int = 3 * 60, err_msg: str = None):
+        self.ctx = ctx
+        self.block_id = block_id
+        self.timeout = timeout
+        self.err_msg = err_msg
+
+    async def __aenter__(self):
+        await self.ctx.add_lock(self.block_id, self.timeout, self.err_msg)
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        await self.ctx.free_lock(self.block_id)
 
 
 @dataclass
@@ -2111,7 +2145,7 @@ class CmdHandler:
         self.banned_cmds = banned_cmds or []
         if isinstance(self.banned_cmds, str):
             self.banned_cmds = [self.banned_cmds]
-        self.block_set = set()
+        self.lock_set = set()
         self.allow_bot_reply_msg = allow_bot_reply_msg
         self.help_command = help_command
         self.disable_help = disable_help
@@ -2362,8 +2396,8 @@ class CmdHandler:
                         if not ('ActionFailed' in exc_desc and 'Timeout' in exc_desc):
                             await context.asend_reply_msg(truncate(f"指令处理失败: {exc_desc}", 256))
                 finally:
-                    for block_id in context.block_ids:
-                        self.block_set.discard(block_id)
+                    for block_id in context.lock_ids:
+                        self.lock_set.discard(block_id)
 
             self.handler_func = func 
             return func
@@ -2757,7 +2791,7 @@ _handler = CmdHandler(['/clean group', '/清理退群'], utils_logger)
 _handler.check_superuser()
 @_handler.handle()
 async def _(ctx: HandlerContext):
-    await ctx.block()
+    await ctx.add_lock()
     current_groups: CurrentGroupInfoDict = {}
     for bot in get_all_bots():
         for group_id in await get_group_ids(bot, refresh=True):

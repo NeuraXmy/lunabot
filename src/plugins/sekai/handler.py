@@ -51,9 +51,16 @@ class SekaiHandlerContext(HandlerContext):
         ctx.data_mode_arg = None
         return ctx
     
-    def block_region(self, key="", timeout=3*60, err_msg: str = None):
+    def add_region_lock(self, key="", timeout=3*60, err_msg: str = None):
         if not self.create_from_region:
-            return self.block(f"{self.region}_{key}", timeout=timeout, err_msg=err_msg)
+            return self.add_lock(f"{self.region}_{key}", timeout=timeout, err_msg=err_msg)
+
+    def free_region_lock(self, key=""):
+        if not self.create_from_region:
+            return self.free_lock(f"{self.region}_{key}")
+
+    def region_lock(self, key="", timeout=3*60, err_msg: str = None):
+        return ContextBlockManager(self, f"{self.region}_{key}", timeout, err_msg)
 
 
 class SekaiCmdHandler(CmdHandler):

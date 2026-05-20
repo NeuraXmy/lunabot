@@ -1624,7 +1624,7 @@ verify_game_account = SekaiCmdHandler([
 verify_game_account.check_cdrate(cd).check_wblist(gbl).check_cdrate(verify_rate_limit)
 @verify_game_account.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region(key=str(ctx.user_id))
+    await ctx.add_region_lock(key=str(ctx.user_id))
     await verify_user_game_account(ctx)
 
 
@@ -1657,7 +1657,7 @@ upload_profile_bg = SekaiCmdHandler([
 upload_profile_bg.check_cdrate(cd).check_wblist(gbl).check_cdrate(profile_bg_upload_rate_limit)
 @upload_profile_bg.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region(key=str(ctx.user_id))
+    await ctx.add_region_lock(key=str(ctx.user_id))
 
     args = ctx.get_args().strip()
     force = False
@@ -1702,7 +1702,7 @@ clear_profile_bg = SekaiCmdHandler([
 clear_profile_bg.check_cdrate(cd).check_wblist(gbl)
 @clear_profile_bg.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region(key=str(ctx.user_id))
+    await ctx.add_region_lock(key=str(ctx.user_id))
 
     args = ctx.get_args().strip()
     force = False
@@ -1722,7 +1722,7 @@ adjust_profile_bg = SekaiCmdHandler([
 adjust_profile_bg.check_cdrate(cd).check_wblist(gbl)
 @adjust_profile_bg.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region(key=str(ctx.user_id))
+    await ctx.add_region_lock(key=str(ctx.user_id))
 
     args = ctx.get_args().strip()
     force = False

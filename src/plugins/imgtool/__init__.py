@@ -433,7 +433,7 @@ img_op = CmdHandler(["/img", "/imgtool"], logger, priority=1)
 img_op.check_cdrate(cd).check_wblist(gbl)
 @img_op.handle()
 async def _(ctx: HandlerContext):
-    await ctx.block(f"{ctx.user_id}", 5)
+    await ctx.add_lock(f"{ctx.user_id}", 5)
     await operate_image(ctx)
 
 # push图片列表Handler

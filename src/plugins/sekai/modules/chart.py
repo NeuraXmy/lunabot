@@ -36,7 +36,7 @@ async def generate_music_chart(
     skill: bool = False
 ) -> Image.Image:
     if use_cache:
-        await ctx.block_region(f"chart_{music_id}_{difficulty}_{skill}")
+        await ctx.add_region_lock(f"chart_{music_id}_{difficulty}_{skill}")
     # 带技能与不带技能的缓存分开
     cache_path_suffix = difficulty if not skill else f"{difficulty}_skill"
     cache_path = CHART_CACHE_PATH.format(region=ctx.region, mid=music_id, diff=cache_path_suffix)
@@ -172,7 +172,7 @@ async def generate_custom_music_score_chart(
 
     else:
         # 玩家自制谱
-        score_type = '玩家'
+        score_type = '社区'
 
         music_id = data['musicId']
         usre_id = data['userId']

@@ -1137,7 +1137,7 @@ async def _(ctx: SekaiHandlerContext):
         save = False
 
     card = await search_single_card(ctx, args)
-    await ctx.block_region(str(card['id']))
+    await ctx.add_region_lock(str(card['id']))
 
     resp = await get_card_story_summary(ctx, card, refresh, model, save)
     if isinstance(resp, Image.Image):

@@ -1055,7 +1055,7 @@ async def get_nickname(user_id):
 # 获取昵称(qq号)的描述串，昵称获取失败则只返回qq号
 async def get_user_desc(user_id):
     nickname = await get_nickname(user_id)
-    if nickname is None:
+    if not nickname:
         return f"{user_id}"
     return f"{nickname}({user_id})"
     
@@ -1397,8 +1397,7 @@ async def add_notice_to_chatbox(notice, box: TextBox=chat_box):
             user_id = content['user_id']
             msg_id = content['message_id']
             msg = find_msg_by_id(msg_id)
-            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg])
-            like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
+            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg]) if msg else f"[未定位消息]"
             text += f"{await get_user_desc(operator_id)} 撤回了消息 {button}"
 
         elif ntype == 'group_msg_emoji_like':
@@ -1406,11 +1405,12 @@ async def add_notice_to_chatbox(notice, box: TextBox=chat_box):
             user_id = content['user_id']
             msg_id = content['message_id']
             msg = find_msg_by_id(msg_id)
-            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg])
-            like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
+            button = get_button_str(f"[{msg['time_id']}]", locate_to_msg, [msg]) if msg else f"[未定位消息]"
+            # like_text = f"{await get_user_desc(user_id)} 给消息 {button} 回应了"
+            like_text = f"{await get_user_desc(user_id)} 给消息 [{msg['time_id']}] 回应了"
             for like in likes:
                 count, emoji_id = like['count'], like['emoji_id']
-                like_text += f" {count}个{emoji_id}"
+                like_text += f" {count}x{emoji_id}"
             text += like_text
 
         elif ntype == 'notify' and content['sub_type'] == 'poke':
@@ -2075,4 +2075,5 @@ if __name__ == '__main__':
             _save_user_nickname_cache()
         except:
             pass
+        os.system("stty sane")
     print('\033[H\033[J', end='')

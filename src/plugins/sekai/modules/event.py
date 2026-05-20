@@ -1154,7 +1154,7 @@ async def _(ctx: SekaiHandlerContext):
         event = await parse_search_single_event_args(ctx, args)
     else:
         event = await get_current_event(ctx, fallback='next_first')
-    await ctx.block_region(str(event['id']))
+    await ctx.add_region_lock(str(event['id']))
 
     resp = await get_event_story_summary(ctx, event, refresh, model, save)
     if isinstance(resp, Image.Image):

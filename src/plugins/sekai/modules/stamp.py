@@ -127,86 +127,86 @@ async def make_stamp_image_cq(ctx: SekaiHandlerContext, sid: int, text: str, for
 
 # 检查某个表情是否有用于制作的底图，没有底图的情况可以请求LLM抠图或返回None，返回[底图路径,额外信息]
 async def ensure_stamp_maker_base_image(ctx: SekaiHandlerContext, sid: int, use_cutout: bool, reply: bool = True) -> tuple[str, str] | None:
-    await ctx.block(f"sid={sid}")
-    filename = f"{sid:06d}.png"
-    base_image_path = f"{STAMP_BASE_IMAGE_DIR}/{filename}"
-    if os.path.isfile(base_image_path):
-        return base_image_path, ""
-    cutout_image_path = f"{STAMP_CUTOUT_IMAGE_DIR}/{filename}"
-    cutout_info = f"该表情底图使用AI自动抠图，若抠图错误可使用\"/pjsk表情刷新{sid}\"重新抠图"
-    if os.path.isfile(cutout_image_path):
+    async with ctx.region_lock(f"sid={sid}"):
+        filename = f"{sid:06d}.png"
+        base_image_path = f"{STAMP_BASE_IMAGE_DIR}/{filename}"
+        if os.path.isfile(base_image_path):
+            return base_image_path, ""
+        cutout_image_path = f"{STAMP_CUTOUT_IMAGE_DIR}/{filename}"
+        cutout_info = f"该表情底图使用AI自动抠图，若抠图错误可使用\"/pjsk表情刷新{sid}\"重新抠图"
+        if os.path.isfile(cutout_image_path):
+            return cutout_image_path, cutout_info
+        
+        if not use_cutout:
+            return None
+        
+        if not config.get('stamp.cutout.enable'):
+            raise ReplyException(f"表情{sid}没有可用的底图")
+        
+        if not await cutout_ratelimit.check(ctx.event):
+            raise NoReplyException()
+        
+        # 请求LLM抠图
+        if reply:
+            await ctx.asend_reply_msg(f"正在进行表情{sid}的AI抠图...")
+
+        stamp = await ctx.md.stamps.find_by_id(sid)
+        assert_and_reply(stamp, f"表情 {sid} 不存在")
+        c1 = stamp.get('characterId1')
+        c2 = stamp.get('characterId2')
+        assert_and_reply(c1 or c2, f"表情 {sid} 不支持抠图")
+
+        img = await get_stamp_image(ctx, sid)
+        w, h = img.size
+        black = Image.new("RGBA", (w, h), (0, 0, 0, 255))
+        black.alpha_composite(img)
+        imgs = [black]
+
+        # 查找该角色第一张人工抠图作为参考图
+        async def get_chara_first_base_image(cid: int) -> Image.Image:
+            for stamp in await ctx.md.stamps.get():
+                if stamp.get('characterId1') != cid or stamp.get('characterId2'):
+                    continue
+                stamp_id = stamp['id']
+                filename = f"{stamp_id:06d}.png"
+                path = f"{STAMP_BASE_IMAGE_DIR}/{filename}"
+                if os.path.isfile(path):
+                    return open_image(path)
+            raise Exception(f"未找到角色cid={cid}的人工抠图参考图，无法进行AI抠图")
+
+        imgs.append(await get_chara_first_base_image(c1))
+        if c2:
+            imgs.append(await get_chara_first_base_image(c2))
+
+        model = get_model_preset('sekai.stamp_cutout')
+        prompt = config.get('stamp.cutout.prompt')
+        tolerance = config.get('stamp.cutout.tolerance')
+        edge = config.get('stamp.cutout.edge')
+
+        logger.info(f"请求LLM表情抠图 sid={sid}")
+        session = ChatSession()
+        session.append_user_content(prompt, imgs)
+
+        def process_resp(resp: ChatSessionResponse):
+            assert resp.images, "LLM未返回抠图结果"
+            return resp.images[0]
+
+        image: Image.Image = await session.get_response(model, process_resp, image_response=True)
+        image = resize_keep_ratio(image, max(w, h) * 2)
+
+        image = (await run_in_pool(cutout_image, image, tolerance)).image
+        image = (await run_in_pool(shrink_image, image, 0, edge)).image
+
+        img_np = np.array(image)
+        alpha_channel = img_np[:, :, 3]
+        transparent_pixel_count = np.sum(alpha_channel < 10)
+        total_pixel_count = img_np.shape[0] * img_np.shape[1]
+        if transparent_pixel_count / total_pixel_count > config.get('stamp.cutout.max_transparent_ratio'):
+            raise Exception(f"抠图失败（检测到透明像素比例过高），请重试")
+
+        create_parent_folder(cutout_image_path)
+        image.save(cutout_image_path)
         return cutout_image_path, cutout_info
-    
-    if not use_cutout:
-        return None
-    
-    if not config.get('stamp.cutout.enable'):
-        raise ReplyException(f"表情{sid}没有可用的底图")
-    
-    if not await cutout_ratelimit.check(ctx.event):
-        raise NoReplyException()
-    
-    # 请求LLM抠图
-    if reply:
-        await ctx.asend_reply_msg(f"正在进行表情{sid}的AI抠图...")
-
-    stamp = await ctx.md.stamps.find_by_id(sid)
-    assert_and_reply(stamp, f"表情 {sid} 不存在")
-    c1 = stamp.get('characterId1')
-    c2 = stamp.get('characterId2')
-    assert_and_reply(c1 or c2, f"表情 {sid} 不支持抠图")
-
-    img = await get_stamp_image(ctx, sid)
-    w, h = img.size
-    black = Image.new("RGBA", (w, h), (0, 0, 0, 255))
-    black.alpha_composite(img)
-    imgs = [black]
-
-    # 查找该角色第一张人工抠图作为参考图
-    async def get_chara_first_base_image(cid: int) -> Image.Image:
-        for stamp in await ctx.md.stamps.get():
-            if stamp.get('characterId1') != cid or stamp.get('characterId2'):
-                continue
-            stamp_id = stamp['id']
-            filename = f"{stamp_id:06d}.png"
-            path = f"{STAMP_BASE_IMAGE_DIR}/{filename}"
-            if os.path.isfile(path):
-                return open_image(path)
-        raise Exception(f"未找到角色cid={cid}的人工抠图参考图，无法进行AI抠图")
-
-    imgs.append(await get_chara_first_base_image(c1))
-    if c2:
-        imgs.append(await get_chara_first_base_image(c2))
-
-    model = get_model_preset('sekai.stamp_cutout')
-    prompt = config.get('stamp.cutout.prompt')
-    tolerance = config.get('stamp.cutout.tolerance')
-    edge = config.get('stamp.cutout.edge')
-
-    logger.info(f"请求LLM表情抠图 sid={sid}")
-    session = ChatSession()
-    session.append_user_content(prompt, imgs)
-
-    def process_resp(resp: ChatSessionResponse):
-        assert resp.images, "LLM未返回抠图结果"
-        return resp.images[0]
-
-    image: Image.Image = await session.get_response(model, process_resp, image_response=True)
-    image = resize_keep_ratio(image, max(w, h) * 2)
-
-    image = (await run_in_pool(cutout_image, image, tolerance)).image
-    image = (await run_in_pool(shrink_image, image, 0, edge)).image
-
-    img_np = np.array(image)
-    alpha_channel = img_np[:, :, 3]
-    transparent_pixel_count = np.sum(alpha_channel < 10)
-    total_pixel_count = img_np.shape[0] * img_np.shape[1]
-    if transparent_pixel_count / total_pixel_count > config.get('stamp.cutout.max_transparent_ratio'):
-        raise Exception(f"抠图失败（检测到透明像素比例过高），请重试")
-
-    create_parent_folder(cutout_image_path)
-    image.save(cutout_image_path)
-    return cutout_image_path, cutout_info
     
 
 # ======================= 指令处理 ======================= #
@@ -219,7 +219,7 @@ pjsk_stamp = SekaiCmdHandler([
 pjsk_stamp.check_cdrate(cd).check_wblist(gbl)
 @pjsk_stamp.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region()
+    await ctx.add_region_lock()
 
     args = ctx.get_args().strip()
     if not args:
@@ -303,7 +303,7 @@ pjsk_rand_stamp = SekaiCmdHandler([
 pjsk_rand_stamp.check_cdrate(cd).check_wblist(gbl)
 @pjsk_rand_stamp.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region()
+    await ctx.add_region_lock()
     args = ctx.get_args().strip()
     format = 'gif'
     if "png" in args:
@@ -312,7 +312,7 @@ async def _(ctx: SekaiHandlerContext):
 
     async def get_rand_sid(cid, can_make):
         stamps = await ctx.md.stamps.get()
-        for i in range(10000):
+        for i in range(100):
             stamp = random.choice(stamps)
             if cid and stamp.get('characterId1') != cid and stamp.get('characterId2') != cid:
                 continue
@@ -349,7 +349,7 @@ pjsk_stamp_refresh = SekaiCmdHandler([
 pjsk_stamp_refresh.check_cdrate(cd).check_wblist(gbl)
 @pjsk_stamp_refresh.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region()
+    await ctx.add_region_lock()
     args = ctx.get_args().strip()
     try:
         sid = int(args)
@@ -379,7 +379,7 @@ pjsk_stamp_refresh_batch = SekaiCmdHandler([
 pjsk_stamp_refresh_batch.check_cdrate(cd).check_wblist(gbl).check_superuser()
 @pjsk_stamp_refresh_batch.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block_region()
+    await ctx.add_region_lock()
     for cid in range(1, 27):
         for stamp in await ctx.md.stamps.get():
             if stamp.get('characterId2'):

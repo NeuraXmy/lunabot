@@ -745,7 +745,7 @@ async def _(ctx: HandlerContext):
     if not is_super and g.mode != GalleryMode.Edit:
         raise ReplyException(f'画廊\"{name}\"不允许上传图片')
 
-    await ctx.block(name)
+    await ctx.add_lock(name)
     
     start_time = datetime.now()
     image_datas = await ctx.aget_image_datas()

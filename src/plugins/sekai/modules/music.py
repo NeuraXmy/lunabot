@@ -937,7 +937,7 @@ async def get_music_trans_title(mid: int, lang: str, default: str=None) -> str:
 # 更新曲名语义库
 async def update_music_name_embs(ctx: SekaiHandlerContext):
     try:
-        await ctx.block_region()
+        await ctx.add_region_lock()
         region = ctx.region
         musics = await ctx.md.musics.get()
         update_list: List[Tuple[str, str]] = []
@@ -2254,7 +2254,7 @@ pjsk_sync_music_alias = CmdHandler([
 pjsk_sync_music_alias.check_cdrate(cd).check_wblist(gbl).check_superuser()
 @pjsk_sync_music_alias.handle()
 async def _(ctx: HandlerContext):
-    await ctx.block(timeout=0)
+    await ctx.add_lock(timeout=0)
     await ctx.asend_reply_msg("开始同步歌曲别名...")
     await sync_music_alias()
     await ctx.asend_reply_msg("同步完成")

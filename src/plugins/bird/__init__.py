@@ -28,7 +28,7 @@ async def get_birds():
 
 # 获取wiki页面图片，返回图片路径列表
 async def get_wiki_page_image(ctx: HandlerContext, name: str, url: str, refresh: bool=False) -> list[str]:
-    await ctx.block(name)
+    await ctx.add_lock(name)
     cache_dir = WIKI_IMAGE_CACHE_PATH.format(name=name)
     if not refresh and (files := glob.glob(os.path.join(cache_dir, "*.jpg"))):
         return sorted(files)

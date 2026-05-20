@@ -82,7 +82,7 @@ extract_card = SekaiCmdHandler([
 extract_card.check_cdrate(cd).check_wblist(gbl)
 @extract_card.handle()
 async def _(ctx: SekaiHandlerContext):
-    await ctx.block()
+    await ctx.add_lock()
     global card_extractor
     bot, event = ctx.bot, ctx.event
     reply_msg = ctx.get_reply_msg()

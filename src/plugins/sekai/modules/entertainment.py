@@ -170,7 +170,7 @@ async def start_guess(ctx: SekaiHandlerContext, guess_type: str, timeout: timede
     current_guesses = list(guess_resp_queues.get(gid, {}).keys())
     current_guess = current_guesses[0] if len(current_guesses) > 0 else None
     assert_and_reply(not current_guess, f"当前{current_guess}正在进行")
-    await ctx.block(f"{gid}", timeout=0)
+    await ctx.add_lock(f"{gid}", timeout=0)
 
     if gid not in guess_resp_queues:
         guess_resp_queues[gid] = {}
