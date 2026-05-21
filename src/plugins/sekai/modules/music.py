@@ -309,7 +309,6 @@ async def sync_music_alias():
         try:
             url = cfg.url.format(mid=mid)
             data = await download_json(url)
-            await asyncio.sleep(cfg.sync_batch_interval)  
             assert data['music_id'] == mid
             aliases = data['aliases']
             # 排除韩语别名
@@ -324,6 +323,9 @@ async def sync_music_alias():
             return False
         except Exception as e:
             logger.warning(f"同步歌曲 {mid} 的别名失败: {get_exc_desc(e)}")
+            return False
+        finally:
+            await asyncio.sleep(cfg.sync_batch_interval)
     updated_num = sum(await batch_gather(*[sync(mid) for mid in mids], batch_size=cfg.sync_batch_size))
     logger.info(f"别名同步完成，{updated_num} 首歌曲的别名发生变更")
     
