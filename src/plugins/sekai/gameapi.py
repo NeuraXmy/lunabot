@@ -23,7 +23,11 @@ class GameApiConfig:
 
 # 获取游戏api相关配置
 def get_gameapi_config(ctx: SekaiHandlerContext) -> GameApiConfig:
-    return GameApiConfig(**(gameapi_config.get(ctx.region, {})))
+    cfg = GameApiConfig()
+    for k, v in gameapi_config.get(ctx.region, {}).items():
+        if hasattr(cfg, k):
+            setattr(cfg, k, v)
+    return cfg
 
 
 # 请求游戏API data_type: json/bytes/None
