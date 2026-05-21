@@ -1672,7 +1672,13 @@ async def compress_ranking_data():
                         with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                             zf.write(db_file, arcname=Path(db_file).name)
                     await run_in_pool(do_zip)
+
                     os.remove(db_file)
+                    if os.path.exists(db_file + '-wal'):
+                        os.remove(db_file + '-wal')
+                    if os.path.exists(db_file + '-shm'):
+                        os.remove(db_file + '-shm')
+
                     logger.info(f"已压缩榜线数据库 {db_file}")
                 
             except Exception as e:
