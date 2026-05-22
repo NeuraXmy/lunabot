@@ -309,8 +309,7 @@ async def sync_music_alias():
         try:
             url = cfg.url.format(mid=mid)
             data = await download_json(url)
-            assert data['music_id'] == mid
-            aliases = data['aliases']
+            aliases = data['data']['aliases']
             # 排除韩语别名
             aliases = [a for a in aliases if not any('\uac00' <= c <= '\ud7af' for c in a)]
             added, removed = alias_db.update(mid, aliases, verbose=False)
