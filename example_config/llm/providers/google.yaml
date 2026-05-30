@@ -100,24 +100,81 @@ models:
         include_thoughts: true
         thinking_level: high
 
+  # ============= 3.x models ============= #
+
+  - name: "gemini-3.1-pro"
+    model_id: "models/gemini-3.1-pro-preview"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: true
+        thinking_level: low
+
+  - name: "gemini-3.1-pro-high"
+    model_id: "models/gemini-3.1-pro-preview"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: true
+        thinking_level: high
+
+  - name: "gemini-3.5-flash"
+    model_id: "models/gemini-3.5-flash"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: false
+  
+  - name: "gemini-3.5-flash-thinking"
+    model_id: "models/gemini-3.5-flash"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: true
+        thinking_level: low
+
+  - name: "gemini-3.5-flash-thinking-medium"
+    model_id: "models/gemini-3.5-flash"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: true
+        thinking_budget: medium
+
+  - name: "gemini-3.5-flash-thinking-high"
+    model_id: "models/gemini-3.5-flash"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: true
+        thinking_level: high
+
   # ============= flash lite models ============= #
 
   - name: "gemini-2.5-flash-lite"
     model_id: "models/gemini-2.5-flash-lite"
     is_multimodal: true
 
+  - name: "gemini-3.1-flash-lite"
+    model_id: "models/gemini-3.1-flash-lite"
+    is_multimodal: true
+    client_kwargs:
+      thinking_config:
+        include_thoughts: false
+
   # ============= imagen models ============= #
 
-  - name: "gemini-2-flash-image"
-    model_id: "models/gemini-2.0-flash-preview-image-generation"
+  - name: "nano-banana"
+    model_id: "models/gemini-2.5-flash-image"
     is_multimodal: true
     image_response: true
 
-  - name: "gemini-2.5-flash-image"
-    model_id: "models/gemini-2.5-flash-image-preview"
+  - name: "nano-banana-pro"
+    model_id: "models/gemini-3-pro-image"
     is_multimodal: true
     image_response: true
 
-  - name: "gemini-3-pro-image"
-    model_id: "models/gemini-3-pro-image-preview"
+  - name: "nano-banana-2"
+    model_id: "models/gemini-3.1-flash-image"
     is_multimodal: true
+    image_response: true

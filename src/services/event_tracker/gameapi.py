@@ -1,7 +1,7 @@
 from .utils import *
 from aiohttp import ClientSession, ClientConnectionError, ClientTimeout
 
-REQUEST_TIMEOUT = 5.0
+REQUEST_TIMEOUT = 7.5
 
 _session: ClientSession | None = None
 
