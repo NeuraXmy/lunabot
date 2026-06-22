@@ -3,7 +3,7 @@ default_masterdata_download_timeout: 10       # 默认MasterData下载超时时�
 default_rip_asset_download_timeout: 5         # 默认解包资源下载超时时间（秒）
 rip_img_cache_max_res: 256*256                # 解包资源图片缓存最大分辨率
 debug_log_img_cache: false                    # 是否启用解包资源图片缓存调试日志
-masterdata_force_reload_interval_hours: 24    # MasterData强制刷新间隔时间（小时）
+masterdata_force_reload_interval_hours: 2400  # MasterData强制刷新间隔时间（小时）
 
 # 日服
 jp:

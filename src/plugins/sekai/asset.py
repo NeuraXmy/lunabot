@@ -144,7 +144,14 @@ class MasterDataManager:
         self._set_sort_keys(DEFAULT_SORT_KEYS)
         self.sorted_data: Dict[str, Dict[str, List[Any]]] = {}          # sorted_data[region][key] = [item1, item2, ...]
         self.lock = asyncio.Lock()
-        self.last_update_time: dict[str, datetime] = {region: datetime.now() for region in ALL_SERVER_REGIONS}
+        self.last_update_time: dict[str, datetime] = {}
+        for region in ALL_SERVER_REGIONS:
+            ts = file_db.get(f"masterdata_last_update_time.{region}.{self.name}", None)
+            if ts:
+                self.last_update_time[region] = datetime.fromtimestamp(ts)
+            else:
+                self.last_update_time[region] = datetime.now()
+                file_db.set(f"masterdata_last_update_time.{region}.{self.name}", self.last_update_time[region].timestamp())
 
     def _set_index_keys(self, index_keys: Union[str, List[str], Dict[str, List[str]]]):
         if isinstance(index_keys, str):
@@ -293,6 +300,7 @@ class MasterDataManager:
                 or datetime.now() - self.last_update_time[region] > timedelta(hours=asset_config.get('masterdata_force_reload_interval_hours', 24)):
                 await self._download_from_db(region, source)
                 self.last_update_time[region] = datetime.now()
+                file_db.set(f"masterdata_last_update_time.{region}.{self.name}", self.last_update_time[region].timestamp())
             # 检查是否存在，如果仍然不存在则报错
             if self.data.get(region) is None:
                 raise Exception(f"获取 MasterData [{region}.{self.name}] 的数据失败")
@@ -330,6 +338,12 @@ class MasterDataManager:
         强制刷新md
         """
         self.last_update_time[region] = datetime.fromtimestamp(0)
+
+    def get_last_update_time(self, region: str) -> datetime:
+        """
+        获取最后一次更新时间
+        """
+        return self.last_update_time.get(region, datetime.fromtimestamp(0))
 
     def is_initialized(self, region: str) -> bool:
         """
@@ -428,6 +442,12 @@ class RegionMasterDataWrapper:
         强制刷新md
         """
         self.mgr.force_reload(self.region)
+
+    def get_last_update_time(self) -> datetime:
+        """
+        获取最后一次更新时间
+        """
+        return self.mgr.get_last_update_time(self.region)
 
     def is_initialized(self) -> bool:
         """

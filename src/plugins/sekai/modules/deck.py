@@ -2242,6 +2242,7 @@ async def deckrec_update_data():
             ctx = SekaiHandlerContext.from_region(region)
 
             current_masterdata_version = await ctx.md.get_version()
+            current_masterdata_version += f".{ctx.md.cards.get_last_update_time().timestamp()}"
             current_musicmetas_update_ts = await music_meta_jsons[ctx.region].get_update_time()
             logger.debug(f"组卡 {region} 当前 masterdata 版本: {current_masterdata_version} musicmetas 更新时间: {current_musicmetas_update_ts}")
 
