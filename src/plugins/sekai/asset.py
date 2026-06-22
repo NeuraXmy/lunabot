@@ -31,6 +31,7 @@ class RegionMasterDbSource:
     version_url: str
     version: str = DEFAULT_VERSION
     asset_version: str = DEFAULT_VERSION
+    last_update_time: datetime = datetime.now()
 
     async def update_version(self):
         version = DEFAULT_VERSION
@@ -143,6 +144,7 @@ class MasterDataManager:
         self._set_sort_keys(DEFAULT_SORT_KEYS)
         self.sorted_data: Dict[str, Dict[str, List[Any]]] = {}          # sorted_data[region][key] = [item1, item2, ...]
         self.lock = asyncio.Lock()
+        self.last_update_time: dict[str, datetime] = {region: datetime.now() for region in ALL_SERVER_REGIONS}
 
     def _set_index_keys(self, index_keys: Union[str, List[str], Dict[str, List[str]]]):
         if isinstance(index_keys, str):
@@ -241,6 +243,9 @@ class MasterDataManager:
         except asyncio.TimeoutError:
             logger.warning(f"下载 MasterData [{region}.{self.name}] 超时")
             return
+        except Exception:
+            logger.print_exc(f"下载 MasterData [{region}.{self.name}] 失败")
+            return
         self.version[region] = source.version
 
         # 缓存到本地
@@ -284,8 +289,10 @@ class MasterDataManager:
             # 检查是否更新
             db_mgr = RegionMasterDbManager.get(region)
             source = await db_mgr.get_latest_source()
-            if get_version_order(self.version.get(region, DEFAULT_VERSION)) < get_version_order(source.version):
+            if get_version_order(self.version.get(region, DEFAULT_VERSION)) < get_version_order(source.version) \
+                or datetime.now() - self.last_update_time[region] > timedelta(hours=asset_config.get('masterdata_force_reload_interval_hours', 24)):
                 await self._download_from_db(region, source)
+                self.last_update_time[region] = datetime.now()
             # 检查是否存在，如果仍然不存在则报错
             if self.data.get(region) is None:
                 raise Exception(f"获取 MasterData [{region}.{self.name}] 的数据失败")
@@ -317,6 +324,18 @@ class MasterDataManager:
         """
         await self._update_before_get(region)
         return self.sorted_data.get(region, {}).get(key)
+
+    def force_reload(self, region: str):
+        """
+        强制刷新md
+        """
+        self.last_update_time[region] = datetime.fromtimestamp(0)
+
+    def is_initialized(self, region: str) -> bool:
+        """
+        检查是否初始化
+        """
+        return self.data.get(region) is not None
 
     @classmethod
     def get(cls, name: str) -> "MasterDataManager":
@@ -404,6 +423,18 @@ class RegionMasterDataWrapper:
         self.region = region
         self.mgr = MasterDataManager.get(name)
     
+    def force_reload(self):
+        """
+        强制刷新md
+        """
+        self.mgr.force_reload(self.region)
+
+    def is_initialized(self) -> bool:
+        """
+        检查是否初始化
+        """
+        return self.mgr.is_initialized(self.region)
+
     async def get(self):
         """
         获取数据
@@ -569,6 +600,19 @@ class RegionMasterDataCollection:
         self.custom_music_score_official_creators                           = RegionMasterDataWrapper(region, "customMusicScoreOfficialCreators")
         self.custom_music_score_official_creator_profiles                   = RegionMasterDataWrapper(region, "customMusicScoreOfficialCreatorProfiles")
         self.custom_music_score_tags                                        = RegionMasterDataWrapper(region, "customMusicScoreTags")
+
+    def get_all_wrappers(self) -> List[RegionMasterDataWrapper]:
+        """
+        获取所有md
+        """
+        return [wrapper for wrapper in self.__dict__.values() if isinstance(wrapper, RegionMasterDataWrapper)]
+    
+    def force_reload_all(self):
+        """
+        强制刷新所有md
+        """
+        for wrapper in self.get_all_wrappers():
+            wrapper.force_reload()
 
     async def get(self, name: str):
         wrapper = RegionMasterDataWrapper(self._region, name)

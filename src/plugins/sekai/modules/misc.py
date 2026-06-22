@@ -35,8 +35,14 @@ pjsk_update = SekaiCmdHandler([
 pjsk_update.check_cdrate(cd).check_wblist(gbl)
 @pjsk_update.handle()
 async def _(ctx: SekaiHandlerContext):
-    mgr = RegionMasterDbManager.get(ctx.region)
     msg = f"{get_region_name(ctx.region)}MasterData数据源"
+
+    args = ctx.get_args().strip().lower()
+    if 'force' in args:
+        ctx.md.force_reload_all()
+        msg += ": 已强制重载"
+
+    mgr = RegionMasterDbManager.get(ctx.region)
     for source in await mgr.get_all_sources(force_update=True):
         msg += f"\n[{source.name}] {source.version}"
     return await ctx.asend_reply_msg(msg.strip())

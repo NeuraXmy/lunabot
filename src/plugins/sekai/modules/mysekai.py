@@ -811,7 +811,7 @@ async def compose_mysekai_res_image(ctx: SekaiHandlerContext, qid: int, show_har
     for item in chara_visit_data['userMysekaiGateCharacters']:
         cgid = item['mysekaiGameCharacterUnitGroupId']
         group = await ctx.md.mysekai_game_character_unit_groups.find_by_id(cgid)
-        if len(group) == 2:
+        if group and len(group) == 2:
             visit_cids.append(cgid)
             if item.get('isReservation'):
                 reservation_cid = cgid

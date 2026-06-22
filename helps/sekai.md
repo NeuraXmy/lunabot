@@ -1307,9 +1307,11 @@ mnr1箱对应的卡池: `eventmnr1`
 ### 刷新MasterData数据
 `/pjsk update` `/pjsk refresh`
 > 立刻检查MasterData数据更新  
+加上 `force` 参数可以强制重新下载数据   
 支持服务器: `所有`
 
-- `/pjsk update`
+- `/pjsk update` 检查更新，如果有更新则会重新下载
+- `/pjsk update force` 强制重新下载
 
 
 ### 查询文本中的屏蔽词
