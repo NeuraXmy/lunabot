@@ -20,6 +20,12 @@ memray_at_startup:
 file_db:
   save_interval_seconds: 5  # FileDB保存间隔时间，设为0则在修改后立刻保存
 
+http:
+  github_token: ""
+  user_agent: "lunabot"
+  download_json_retry_attempts: 0
+  download_json_retry_wait_seconds: 1
+
 timer:
   enable: false
   log_prefix:

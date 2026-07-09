@@ -720,28 +720,66 @@ async def adump_json(data: dict, path: str):
     """
     return await run_in_pool(dump_json, data, path)
 
+def _get_github_token() -> str:
+    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if token:
+        return token
+    return global_config.get('http.github_token', '', raise_exc=False)
+
+def _get_download_json_headers(url: str) -> dict:
+    headers = {
+        'Accept-Language': 'en',
+    }
+    if "raw.githubusercontent.com" in url:
+        headers['User-Agent'] = global_config.get('http.user_agent', 'mybot', raise_exc=False)
+        token = _get_github_token()
+        if token:
+            headers['Authorization'] = f"Bearer {token}"
+    return headers
+
+async def _get_http_error_detail(resp: aiohttp.ClientResponse) -> str:
+    detail = resp.reason
+    try:
+        text = await resp.text()
+        if text:
+            detail = text
+            json_detail = loads_json(text)
+            if isinstance(json_detail, dict):
+                detail = json_detail.get('detail') or json_detail.get('message') or text
+    except Exception:
+        pass
+    return detail
+
 async def download_json(url: str) -> dict:
     """
     异步下载json文件
     """
-    headers = {
-        'Accept-Language': 'en',
-    }
-    async with get_client_session().get(url, headers=headers, verify_ssl=False) as resp:
-        if resp.status != 200:
-            try:
-                detail = await resp.text()
-                detail = loads_json(detail)['detail']
-            except:
-                pass
+    headers = _get_download_json_headers(url)
+    retry_attempts = max(1, int(global_config.get('http.download_json_retry_attempts', 3, raise_exc=False)))
+    retry_wait_seconds = float(global_config.get('http.download_json_retry_wait_seconds', 1, raise_exc=False))
+    for attempt in range(1, retry_attempts + 1):
+        async with get_client_session().get(url, headers=headers, verify_ssl=False) as resp:
+            if resp.status == 200:
+                if "text/plain" in resp.content_type:
+                    return loads_json(await resp.text())
+                if "application/octet-stream" in resp.content_type:
+                    import io
+                    return loads_json(io.BytesIO(await resp.read()).read())
+                return await resp.json()
+
+            detail = await _get_http_error_detail(resp)
+            if resp.status == 429 and attempt < retry_attempts:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    wait_seconds = float(retry_after) if retry_after else retry_wait_seconds * attempt
+                except ValueError:
+                    wait_seconds = retry_wait_seconds * attempt
+                utils_logger.warning(f"下载 {url} 触发限流: {resp.status} {detail}，{wait_seconds:.1f} 秒后重试")
+                await asyncio.sleep(wait_seconds)
+                continue
+
             utils_logger.error(f"下载 {url} 失败: {resp.status} {detail}")
             raise HttpError(resp.status, detail)
-        if "text/plain" in resp.content_type:
-            return loads_json(await resp.text())
-        if "application/octet-stream" in resp.content_type:
-            import io
-            return loads_json(io.BytesIO(await resp.read()).read())
-        return await resp.json()
 
 def load_json_zstd(file_path: str) -> dict:
     with open(file_path, 'rb') as file:
