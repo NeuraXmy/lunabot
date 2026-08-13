@@ -37,6 +37,8 @@ async def record_new_message(bot: Bot, event: MessageEvent):
     group_id = event.group_id
     user_name = get_user_name_by_event(event)
 
+    max_message_cache_count = config.get('max_message_cache_count', 100)
+
     for cid, group_msgs in message_pool.items():
         # print(f"add msg {event.message_id} of group {group_id} to {cid}")
         if group_id not in group_msgs:
@@ -48,15 +50,22 @@ async def record_new_message(bot: Bot, event: MessageEvent):
             'nickname': user_name,
             'msg': get_msg(event),
         })
+        if len(group_msgs[group_id]) > max_message_cache_count:
+            group_msgs[group_id] = group_msgs[group_id][-max_message_cache_count:]
 
 # 记录新通知
 @before_record_notice_hook
 async def record_new_notice(bot: Bot, notice: dict):
     if not (group_id := notice.get('group_id')): return
+
+    max_notice_cache_count = config.get('max_notice_cache_count', 100)
+
     for cid, group_notices in notice_pool.items():
         if group_id not in group_notices:
             group_notices[group_id] = []
         group_notices[group_id].append(notice)
+        if len(group_notices[group_id]) > max_notice_cache_count:
+            group_notices[group_id] = group_notices[group_id][-max_notice_cache_count:]
 
 
 # ------------------------------ RPC Handler ------------------------------ #
