@@ -7,6 +7,7 @@ import json
 import os
 import re
 import traceback
+import errno
 from dataclasses import dataclass
 import yaml
 from functools import partial
@@ -49,7 +50,19 @@ MSG_HISTORY_LIMIT = 100
 HEARTBEAT_INTERVAL = 5
 HEARTBEAT_FAIL_LIMIT = 3
 RPC_TIMEOUT = 10
-IMAGE_OPEN_COMMAND = 'cursor {local_image_path}'
+# 历史消息/积压新消息这类可能很大的请求，用更长的超时，否则会误判为掉线
+RPC_LONG_TIMEOUT = 60
+# 建立ws连接的超时，避免卡在握手上导致重连循环停摆
+CONNECT_TIMEOUT = 10
+# 关闭ws连接的超时，超时后直接abort底层socket，绝不允许卡住重连
+CLOSE_TIMEOUT = 3
+# ws单条消息大小上限，None为不限制。
+# 默认1MB，休眠唤醒后服务器一次性返回的积压消息很容易超过该值，
+# 超过时websockets会以1009直接断开连接，重连后又拉同样的数据，导致永远连不上
+WS_MAX_SIZE = None
+# 两次心跳的间隔超过该秒数，认为期间系统休眠过，旧连接必然已失效
+TIME_JUMP_THRESHOLD = HEARTBEAT_INTERVAL * 4
+IMAGE_OPEN_COMMAND = 'open -b com.qoder.ide {local_image_path}'
 SERVER_LOG_LINE_LIMIT = 100
 SPLIT_SEND_MSG_LEN = 2 ** 18
 
@@ -645,7 +658,10 @@ def show_hide_server_log_box():
 
 def refresh():
     # 刷新群组或者日志
-    if layout.body == server_log_box:
+    if not session.is_connected():
+        # 离线时点刷新的语义就是“把连接整好”，直接做一次硬重置
+        aloop.create_task(reconnect())
+    elif layout.body == server_log_box:
         aloop.create_task(update_server_log())
     else:
         aloop.create_task(enter_group(None))
@@ -689,6 +705,36 @@ async def _stop_msg_loop_task():
     _msg_loop_task = None
 
 
+# 区分“本任务真的被取消了”和“等待的内部future被别人取消了”。
+# aiorpcx 在连接断开时会直接 cancel 掉所有等待中的请求 future，这时 await 会抛 CancelledError，
+# 而 CancelledError 是 BaseException，`except Exception` 拦不住，一直往上抛就会把整个循环任务打死，
+# 表现就是“永远连不上且刷新/重连都没用”
+def _is_self_cancelled():
+    task = asyncio.current_task()
+    if task is None:
+        return True
+    return getattr(task, 'cancelling', lambda: 0)() > 0
+
+
+# 休眠唤醒或异常后，本进程 asyncio 事件循环的 selector 可能残留已失效的 fd，
+# 之后所有新建连接都会以下面这些“本地 fd 已损坏”的 errno 失败，且无法在进程内清理，
+# 只能靠重建事件循环（=重启进程）恢复。这类错误要和“服务端没开/网络不通”
+# （ECONNREFUSED、超时）区分开：后者不该触发自重启，否则服务端一挂就会无限重启。
+_UNRECOVERABLE_ERRNOS = {
+    getattr(errno, name) for name in ('EBADF', 'ENOTSOCK', 'EBADFD', 'EFAULT')
+    if hasattr(errno, name)
+}
+
+def _find_unrecoverable_local_error(exc) -> bool:
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno in _UNRECOVERABLE_ERRNOS:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 class Session:
     def __init__(self, host, port, token):
         self.host = host
@@ -696,54 +742,160 @@ class Session:
         self.token = token
         self.session = None
         self.ws_client = None
-        self._close_lock = asyncio.Lock()
+        self._connecting = False
     
+    @staticmethod
+    def _get_ws(rpc_session):
+        # aiorpcx: RPCSession.transport -> WSTransport.websocket -> websockets 的连接对象
+        try:
+            return rpc_session.transport.websocket
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_ws_alive(cls, rpc_session):
+        if rpc_session is None:
+            return False
+        try:
+            if rpc_session.is_closing():
+                return False
+        except Exception:
+            return False
+        ws = cls._get_ws(rpc_session)
+        if ws is None:
+            return False
+        # 底层socket已经断开（休眠唤醒、服务端断开等）时必须立刻判定为离线，
+        # 否则要等到心跳超时才会重连
+        if getattr(ws, 'closed', False):
+            return False
+        return True
+
     def is_connected(self):
-        return self.session is not None
+        if self.session is None:
+            return False
+        if not self._is_ws_alive(self.session):
+            # 连接已经死了，丢弃引用，剩下的清理交给 reconnect_loop 的 connect
+            self.session = None
+            return False
+        return True
 
     async def connect(self):
-        await _stop_msg_loop_task()
-        await self.close()
-        # 旧 socket 释放不完整时立刻再 connect，asyncio 上易出现 Errno 9（EBADF）
-        await asyncio.sleep(0.1)
-        ws = aiorpcx.connect_ws(f'ws://{self.host}:{self.port}')
+        if self._connecting:
+            raise RuntimeError('连接正在进行中')
+        self._connecting = True
         try:
-            self.session = await ws.__aenter__()
-            self.ws_client = ws
-        except BaseException:
-            self.session = None
-            self.ws_client = None
+            await _stop_msg_loop_task()
+            await self.close()
+            # 旧 socket 释放不完整时立刻再 connect，asyncio 上易出现 Errno 9（EBADF）
+            await asyncio.sleep(0.1)
+            ws = aiorpcx.connect_ws(
+                f'ws://{self.host}:{self.port}',
+                max_size=WS_MAX_SIZE,
+                open_timeout=CONNECT_TIMEOUT,
+                close_timeout=CLOSE_TIMEOUT,
+            )
             try:
-                await ws.__aexit__(None, None, None)
-            except Exception:
-                pass
-            raise
+                self.session = await asyncio.wait_for(ws.__aenter__(), CONNECT_TIMEOUT)
+                self.ws_client = ws
+            except BaseException:
+                self.session = None
+                self.ws_client = None
+                await self._shutdown(ws)
+                raise
+        finally:
+            self._connecting = False
     
     async def close(self):
-        async with self._close_lock:
-            await self._close_unlocked()
+        # 先无条件清掉状态再去关闭，保证：
+        # 1. 即使关闭过程卡住，客户端也已经是“已断开”状态，可以重新连接
+        # 2. 多处并发调用 close 时不会相互等待堆积
+        ws_client, self.ws_client, self.session = self.ws_client, None, None
+        if ws_client is not None:
+            await self._shutdown(ws_client)
     
-    async def _close_unlocked(self):
-        if self.ws_client is not None:
+    @classmethod
+    async def _shutdown(cls, ws_client):
+        # aiorpcx 的 WSClient.__aexit__ 不会回收 process_messages 后台任务，
+        # 旧任务活着与新连接并发会弄出 EBADF（Errno 9），必须自己取消
+        task = getattr(ws_client, 'process_messages_task', None)
+        if task is not None and not task.done():
+            task.cancel()
+        try:
+            await asyncio.wait_for(ws_client.__aexit__(None, None, None), CLOSE_TIMEOUT)
+        except Exception:
+            # 优雅关闭超时/失败（半死socket很常见），强制断开底层连接
+            cls._abort(ws_client)
+        if task is not None and task is not asyncio.current_task():
             try:
-                await self.ws_client.__aexit__(None, None, None)
+                await task
             except Exception:
                 pass
-            self.session = None
-            self.ws_client = None
+            except asyncio.CancelledError:
+                pass
+    
+    @classmethod
+    def _abort(cls, ws_client):
+        # 同步强制断开，不依赖任何 await
+        try:
+            ws = ws_client.transport.websocket
+        except Exception:
+            return
+        for func in (getattr(ws, 'fail_connection', None),
+                     getattr(getattr(ws, 'transport', None), 'abort', None)):
+            if func is None:
+                continue
+            try:
+                func()
+            except Exception:
+                pass
+    
+    def abort_now(self):
+        '''退出时同步强制断开，使服务端能尽快回收旧会话'''
+        ws_client, self.ws_client, self.session = self.ws_client, None, None
+        if ws_client is not None:
+            self._abort(ws_client)
+    
+    def describe(self):
+        ws = self._get_ws(self.session) if self.session else None
+        return (f"session={'有' if self.session else '无'} "
+                f"ws_closed={getattr(ws, 'closed', None)} "
+                f"close_code={getattr(ws, 'close_code', None)} "
+                f"connecting={self._connecting} "
+                f"msg_loop={'运行中' if _msg_loop_task and not _msg_loop_task.done() else '未运行'}")
     
     async def send_request(self, method, params=None, default=None, timeout=RPC_TIMEOUT):
+        sess = self.session
         try:
-            if self.session is None:
+            if sess is None:
                 raise RuntimeError('RPC session not connected')
             if params is None:
                 params = []
             params = [self.token] + params
-            return await asyncio.wait_for(self.session.send_request(method, params), timeout)
+            return await asyncio.wait_for(sess.send_request(method, params), timeout)
+        except aiorpcx.RPCError as exc:
+            # 服务端返回的业务错误，连接本身是好的，不能因此断开重连
+            log_box.add_line(f"请求错误({method}): {exc}")
+            return default
+        except asyncio.CancelledError:
+            if _is_self_cancelled():
+                raise
+            # 连接被底层断开导致请求被 cancel（如响应超过 ws 大小限制、服务端踢人），
+            # 当成普通的请求失败处理，给重连循环一个恢复的机会
+            log_box.add_line(f"请求被中断({method})，连接可能已断开")
+            if sess is self.session:
+                await self.close()
+            return default
         except Exception as exc:
-            await self.close()
-            log_box.add_line(f"请求失败: {exc}")
-            log_box.add_line(f"{traceback.format_exc()}")
+            # 只有连接真的挂了才断开；单次请求超时（服务端慢）不应该拖垮整个连接，
+            # 否则会陷入“超时->重连->重新拉同样的重请求->再超时”的死循环；
+            # 真正的僵死连接交由 heartbeat_loop 的连续失败熔断处理
+            if sess is self.session and not self._is_ws_alive(sess):
+                await self.close()
+            if isinstance(exc, asyncio.TimeoutError):
+                log_box.add_line(f"请求超时({method}, {timeout}s)")
+            else:
+                log_box.add_line(f"请求失败({method}): {exc!r}")
+                log_box.add_line(f"{traceback.format_exc()}")
             return default
         
 session = Session(SERVER_HOST, SERVER_PORT, SERVER_TOKEN)
@@ -767,7 +919,8 @@ def require_connected(func):
 @require_connected
 async def rpc_get_group_list():
     global session
-    return await session.send_request('get_group_list', [], default=[])
+    # default 为 None，让调用方能区分“请求失败”和“真的没有群”
+    return await session.send_request('get_group_list', [], default=None)
 
 @require_connected
 async def rpc_get_group_member_names(group_id, user_ids: list[int]):
@@ -777,12 +930,13 @@ async def rpc_get_group_member_names(group_id, user_ids: list[int]):
 @require_connected
 async def rpc_get_group_new_msg_and_notice(group_id):
     global session
-    return await session.send_request('get_group_new_msg_and_notice', [group_id], default=[])
+    # 休眠唤醒后这里会一次性拉回大量积压消息，用长超时
+    return await session.send_request('get_group_new_msg_and_notice', [group_id], default=[], timeout=RPC_LONG_TIMEOUT)
 
 @require_connected
 async def rpc_get_group_history_msg_and_notice(group_id, limit):
     global session
-    return await session.send_request('get_group_history_msg_and_notice', [group_id, limit], default=[])
+    return await session.send_request('get_group_history_msg_and_notice', [group_id, limit], default=[], timeout=RPC_LONG_TIMEOUT)
 
 @require_connected
 async def rpc_send_group_msg(group_id, msg):
@@ -795,7 +949,7 @@ async def rpc_send_group_msg(group_id, msg):
 @require_connected
 async def rpc_get_client_data(name):
     global session
-    return await session.send_request('get_client_data', [name], default={})
+    return await session.send_request('get_client_data', [name], default=None)
 
 @require_connected
 async def rpc_set_client_data(name, data):
@@ -850,7 +1004,11 @@ class ServerDB:
         self.data = {}
 
     async def load(self):
-        self.data = await rpc_get_client_data(self.name) or self.data
+        data = await rpc_get_client_data(self.name)
+        # None 说明请求没成功，不能当成“服务器上没数据”处理，否则会用旧数据接着跑
+        if data is None:
+            raise RuntimeError('获取服务器用户数据失败')
+        self.data = data or self.data
 
     def keys(self):
         return self.data.keys()
@@ -874,9 +1032,50 @@ class ServerDB:
 
 server_db = ServerDB(CLIENT_NAME)
 
+# 自重启：selector 损坏等无法在进程内恢复的情况下，干净地用新进程替换当前进程，
+# 效果等价于用户手动“重启终端”，但会保留当前终端窗口，并自动恢复到原来的群/状态
+_pending_restart = False
+
+def trigger_self_restart(reason: str = "", force: bool = False):
+    global _pending_restart
+    if _pending_restart:
+        return
+    now = datetime.now().timestamp()
+    hist = [float(x) for x in os.environ.get('_CHATCLIENT_RESTART_TS', '').split(',') if x]
+    hist = [t for t in hist if now - t < 120]
+    # 防重启风暴：120s 内自动重启太多次说明判断可能有误（如服务端长时间不可用），先停手
+    if not force and len(hist) >= 4:
+        log_box.add_line("自动重启过于频繁，已暂停自动重启；排查网络/服务端后可用 /restart 手动重启")
+        set_footer_split_text("自动重启过于频繁，已暂停", 5)
+        return
+    if not force:
+        hist.append(now)
+        os.environ['_CHATCLIENT_RESTART_TS'] = ','.join(str(t) for t in hist)
+    _pending_restart = True
+    log_box.add_line(f"正在重启客户端...{(' ' + reason) if reason else ''}")
+    set_footer_split_text("正在重启客户端...", 3)
+    try:
+        session.abort_now()
+    except Exception:
+        pass
+    # 停掉事件循环让 urwid 的 run() 返回，随后由 __main__ 的 finally 完成清理并 execv
+    try:
+        aloop.call_soon(aloop.stop)
+    except Exception:
+        try:
+            aloop.stop()
+        except Exception:
+            pass
+
+
+# 硬重置：无论当前连接多么僵，调用后客户端一定回到干净的“未连接”状态，
+# 接下来由 reconnect_loop 重建连接
 async def reconnect():
+    log_box.add_line(f"重置连接: {session.describe()}")
     await _stop_msg_loop_task()
     await session.close()
+    restart_dead_loops()
+    set_footer_split_text("已重置连接，等待重连...", 2)
 
 # ------------------------------------ 聊天逻辑 ------------------------------------ #
 
@@ -912,7 +1111,7 @@ class Data:
     # 是否有特别关注未读消息 
     has_watch_unread = {}
     # 自身id
-    self_id = []
+    self_id = None
     # 是否有at和回复自己消息
     has_at_reply = {}
 gdata = Data()
@@ -930,6 +1129,10 @@ def init_data_by_file_db():
 async def init_data_by_server():
     log_box.add_line("正在获取群组列表...")
     gdata.group_list = await rpc_get_group_list()
+    # 这一步失败必须抛异常：否则后面的 rpc 会因为已经掉线而静默返回 None，
+    # reconnect_loop 会误报“连接成功”，然后永远停在一个空壳状态里
+    if gdata.group_list is None:
+        raise RuntimeError('获取群组列表失败')
     log_box.add_line(f"获取到{len(gdata.group_list)}个群组")
 
     gdata.unread_msg.clear()
@@ -945,7 +1148,7 @@ async def init_data_by_server():
     gdata.face_urls      = server_db.get('face_urls', [])
     gdata.opened_group   = server_db.get('opened_group', [])
     gdata.watch_user_id  = server_db.get('watch_user_id', [])
-    gdata.self_id        = server_db.get('self_id', [])
+    gdata.self_id        = server_db.get('self_id', None)
     log_box.add_line("加载位于服务器的用户数据成功")
 
     log_box.add_line("正在更新群组信息...")
@@ -1047,6 +1250,8 @@ async def _get_cached_nickname(user_id) -> str | None:
 
 # 获取昵称，昵称获取失败则只返回qq号
 async def get_nickname(user_id):
+    if user_id == 'all':
+        return '全体成员'
     nickname = await _get_cached_nickname(user_id)
     if nickname is None:
         return str(user_id)
@@ -1497,26 +1702,31 @@ async def get_group_new_msg():
 
     # 其他群的新消息
     for group in gdata.opened_group:
-        if str(group['group_id']) != str(gdata.cur_group_id):
+        group_id = str(group['group_id'])
+        if group_id != str(gdata.cur_group_id):
             new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(group['group_id']) or ([], [])
 
             # 更新未读消息数
-            if str(group['group_id']) not in gdata.unread_msg:
-                gdata.unread_msg[str(group['group_id'])] = 0
-            gdata.unread_msg[str(group['group_id'])] += len(new_msgs) + len(new_notices)
+            if group_id not in gdata.unread_msg:
+                gdata.unread_msg[group_id] = 0
+            for msg in new_msgs:
+                if str(msg['user_id']) != gdata.self_id:
+                    gdata.unread_msg[group_id] += 1
+            for notice in new_notices:
+                gdata.unread_msg[group_id] += 1
 
             for msg in new_msgs:
                 # 检测是否有特别关注的未读消息
                 if str(msg['user_id']) in gdata.watch_user_id:
-                    gdata.has_watch_unread[str(group['group_id'])] = True
+                    gdata.has_watch_unread[group_id] = True
                 # 检测是否有at和回复自己消息
                 for seg in msg['msg']:
                     if seg['type'] == 'at' and str(seg['data']['qq']) in gdata.self_id:
-                        gdata.has_at_reply[str(group['group_id'])] = True
+                        gdata.has_at_reply[group_id] = True
                     if seg['type'] == 'reply':
                         reply_msg = find_msg_by_id(seg['data']['id'])
                         if reply_msg and reply_msg['user_id'] == gdata.self_id:
-                            gdata.has_at_reply[str(group['group_id'])] = True
+                            gdata.has_at_reply[group_id] = True
 
 # 根据群id查找是否有已经打开的群，返回索引
 def find_opened_group_index(group_id):
@@ -1645,10 +1855,10 @@ async def send_msg(msg):
                 # 非GIF先缩小并保存为jpg
                 if not pic.endswith('.gif'):
                     image = Image.open(image_path).convert('RGB')
-                    image.thumbnail((1024, 1024))
+                    # image.thumbnail((1024, 1024))
                     os.makedirs(TMP_FILE_FOLDER, exist_ok=True)
                     tmp_save_path = os.path.join(TMP_FILE_FOLDER, 'image_to_send.jpg')
-                    image.save(tmp_save_path)
+                    image.save(tmp_save_path, quality=75, optimize=True, subsampling=1)
                     image_path = tmp_save_path
                 # 编码为base64发送
                 with open(image_path, 'rb') as f:
@@ -1691,7 +1901,9 @@ async def send_msg(msg):
             else:
                 log_box.add_line(f'发送失败 找不到消息: {id}')
                 return
-    
+        # 匹配换行
+        msg = msg.replace('\\n', '\n')
+        
         if not msg: return
 
     if not is_raw:
@@ -1707,9 +1919,20 @@ async def send_msg(msg):
 
 # ------------------------------------ 更新逻辑 ------------------------------------ #
 
+# 将底层连接异常翻译成人能看懂的描述，方便定位到底是本地还是服务端的问题
+def describe_connect_error(exc):
+    if isinstance(exc, asyncio.TimeoutError):
+        return f"连接超时({CONNECT_TIMEOUT}s)，服务端无响应或已卡死"
+    if isinstance(exc, ConnectionRefusedError):
+        return "连接被拒绝，服务端未启动或端口不对"
+    if isinstance(exc, OSError):
+        return f"网络/系统错误(errno={getattr(exc, 'errno', None)}): {exc!r}"
+    return f"{exc!r}"
+
 # 服务器连接循环
 async def reconnect_loop():
     global _msg_loop_task
+    fail_count = 0
     while True:
         async with PeriodControl(RECONNECT_INTERVAL):
             if not session.is_connected():
@@ -1739,13 +1962,27 @@ async def reconnect_loop():
                     else:
                         await enter_group(None)
 
+                    # 初始化过程中可能已经又掉线了，确认一下再开消息循环
+                    if not session.is_connected():
+                        raise RuntimeError('初始化过程中连接已断开')
+
                     loop = asyncio.get_running_loop()
                     _msg_loop_task = loop.create_task(get_msg_loop())
+                    fail_count = 0
 
                 except Exception as exc:
+                    fail_count += 1
                     set_footer_split_text("连接失败", 1)
-                    log_box.add_line(f"连接失败: {exc}")
+                    log_box.add_line(f"连接失败({fail_count}): {describe_connect_error(exc)}")
                     log_box.add_line(f"{traceback.format_exc()}")
+                    # 连接建立后才失败的情况（如初始化报错）必须把连接也收掉，
+                    # 否则会留下一个“看起来在线但没有消息循环”的僵死连接，且不会再重连
+                    await _stop_msg_loop_task()
+                    await session.close()
+                    # selector 残留失效 fd 这类本地损坏无法在进程内恢复（表现为怎么重连都失败、
+                    # 只能整个重启），检测到就自动重启客户端（保留终端）
+                    if _find_unrecoverable_local_error(exc):
+                        trigger_self_restart("检测到事件循环/文件描述符损坏（常见于休眠唤醒）")
 
 
 # 消息获取循环
@@ -1796,6 +2033,15 @@ async def cmd_loop():
 
             elif cmd == '/reconnect':
                 await reconnect()
+
+            elif cmd == '/restart':
+                trigger_self_restart("手动 /restart", force=True)
+
+            elif cmd == '/status':
+                log_box.add_line(f"连接状态: {session.describe()}")
+                log_box.add_line(f"后台循环: {describe_background_loops()}")
+                log_box.add_line(f"服务器: ws://{SERVER_HOST}:{SERVER_PORT} 延迟: {int(gdata.delay * 1000)}ms")
+                unfold_logbox()
 
             elif cmd.startswith('/echo '):
                 log_box.add_line(cmd[6:])
@@ -2010,13 +2256,25 @@ async def update_loop():
 # heartbeat循环
 async def heartbeat_loop():
     fail_count = 0
+    last_tick = datetime.now()
     while True:
         async with PeriodControl(HEARTBEAT_INTERVAL):
+            now = datetime.now()
+            gap = (now - last_tick).total_seconds()
+            last_tick = now
+            # 系统休眠/挂起后，旧连接的 socket 实际上已经失效（但可能还“看起来”是通的），
+            # 不等心跳超时，直接丢掉重建，否则会长时间卡在僵死连接上
+            if gap > TIME_JUMP_THRESHOLD and session.is_connected():
+                log_box.add_line(f"检测到时间跳变{int(gap)}s（可能是休眠唤醒），主动重连")
+                set_footer_split_text("休眠唤醒，正在重连...", 2)
+                fail_count = 0
+                await reconnect()
+                continue
             if session.is_connected():
                 try:
                     t = datetime.now().timestamp()
                     res = await session.send_request('echo', [str(t)])
-                    assert res.split(' ')[1] == str(t)
+                    assert res and res.split(' ')[1] == str(t)
                     gdata.delay = datetime.now().timestamp() - t
                     fail_count = 0
                 except Exception as exc:
@@ -2053,6 +2311,45 @@ def global_keypress(key):
 
 # ------------------------------------ 主程序 ------------------------------------ #
 
+# 各个后台循环。任何一个循环因为未捕获异常而退出，对用户来说就是“永远连不上且怎么刷都没用”，
+# 所以统一用 supervisor 包一层，挂了就自动重拉
+BACKGROUND_LOOPS = {}
+
+async def loop_supervisor(name, coro_func):
+    while True:
+        try:
+            await coro_func()
+            log_box.add_line(f"{name}意外结束，即将重启")
+        except asyncio.CancelledError:
+            # 只有确实是自己被取消（退出）才停下来，
+            # 其他从底层流上来的 CancelledError 不能让循环就此死掉
+            if _is_self_cancelled():
+                raise
+            log_box.add_line(f"{name}被底层中断，即将重启")
+        except Exception as exc:
+            log_box.add_line(f"{name}异常退出: {exc!r}，即将重启")
+            log_box.add_line(f"{traceback.format_exc()}")
+        await asyncio.sleep(1)
+
+def start_background_loops():
+    for name, coro_func in (
+        ('连接循环', reconnect_loop),
+        ('命令循环', cmd_loop),
+        ('界面循环', update_loop),
+        ('心跳循环', heartbeat_loop),
+    ):
+        BACKGROUND_LOOPS[name] = (coro_func, aloop.create_task(loop_supervisor(name, coro_func)))
+
+def restart_dead_loops():
+    for name, (coro_func, task) in list(BACKGROUND_LOOPS.items()):
+        if task.done():
+            log_box.add_line(f"{name}已停止，重新启动")
+            BACKGROUND_LOOPS[name] = (coro_func, aloop.create_task(loop_supervisor(name, coro_func)))
+
+def describe_background_loops():
+    return ' '.join(f"{name}={'运行中' if not task.done() else '已停止'}"
+                    for name, (_, task) in BACKGROUND_LOOPS.items())
+
 if __name__ == '__main__':
     try:
         init_data_by_file_db()
@@ -2060,10 +2357,7 @@ if __name__ == '__main__':
         aloop = asyncio.get_event_loop()
         ev_loop = urwid.AsyncioEventLoop(loop=aloop)
         loop = urwid.MainLoop(layout, PALLETE, unhandled_input=global_keypress, event_loop=ev_loop)
-        aloop.create_task(reconnect_loop())
-        aloop.create_task(cmd_loop())
-        aloop.create_task(update_loop())
-        aloop.create_task(heartbeat_loop())
+        start_background_loops()
         loop.run()
     except KeyboardInterrupt:
         pass
@@ -2071,9 +2365,18 @@ if __name__ == '__main__':
         pass
     finally:
         try:
-            asyncio.run(session.close())
+            # 同步强制断开：不能用 asyncio.run（会新建事件循环，操作旧循环的 socket 会报错），
+            # 直接 abort 能让服务端尽快发现旧连接已死，避免下次启动时被旧会话卡住
+            session.abort_now()
             _save_user_nickname_cache()
         except:
             pass
         os.system("stty sane")
+        os.system("reset")
+        if _pending_restart:
+            # 用新进程替换当前进程：全新的事件循环/selector，等价于手动重启但保留终端窗口
+            try:
+                os.execv(sys.executable, [sys.executable] + sys.argv)
+            except Exception:
+                pass
     print('\033[H\033[J', end='')
