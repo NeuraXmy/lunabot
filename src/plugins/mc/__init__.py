@@ -113,12 +113,14 @@ class ServerData:
     async def query_log(self):
         client_id = f'mybot_group_{self.group_id}'
         url = f'{self.url}/query?client_id={client_id}'
-        async with get_client_session().get(url, verify_ssl=False) as resp:
-            data = await resp.text()
-            if resp.status != 200:
-                raise Exception(f'{data}')
-            json_data = loads_json(data)
-            return json_data
+        async def query():
+            async with get_client_session().get(url, verify_ssl=False) as resp:
+                data = await resp.text()
+                if resp.status != 200:
+                    raise Exception(f'{data}')
+                json_data = loads_json(data)
+                return json_data
+        return await asyncio.wait_for(query(), timeout=10)
 
     # 服务器执行rcon
     async def execute_rcon(self, cmd, verbose=True):
