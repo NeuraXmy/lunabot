@@ -1459,7 +1459,11 @@ async def compose_mysekai_fixture_detail_image(ctx: SekaiHandlerContext, fids: L
 
 # 合成mysekai门升级材料图片
 async def compose_mysekai_door_upgrade_image(ctx: SekaiHandlerContext, qid: int, spec_gate_id: int = None) -> Image.Image:
-    GATE_MAX_LV = 40
+    gate_max_lv = {}
+    for item in await ctx.md.mysekai_gate_material_groups.get():
+        gid, lv = item['groupId'] // 1000, item['groupId'] % 1000
+        if gid not in gate_max_lv or lv > gate_max_lv[gid]:
+            gate_max_lv[gid] = lv
 
     profile = None
     if qid:
@@ -1483,7 +1487,7 @@ async def compose_mysekai_door_upgrade_image(ctx: SekaiHandlerContext, qid: int,
         mid = item['mysekaiMaterialId']
         quantity = item['quantity']
         if gid not in gate_materials:
-            gate_materials[gid] = [[] for _ in range(GATE_MAX_LV)]
+            gate_materials[gid] = [[] for _ in range(gate_max_lv[gid])]
         gate_materials[gid][level - 1].append({
             'mid': mid,
             'quantity': quantity,
@@ -1504,7 +1508,7 @@ async def compose_mysekai_door_upgrade_image(ctx: SekaiHandlerContext, qid: int,
         if not spec_gate_id:
             # 如果没有指定门，则使用最大等级的门
             for gid, lv in spec_lvs.items():
-                if lv > spec_lvs.get(spec_gate_id, 0) and lv != GATE_MAX_LV:
+                if lv > spec_lvs.get(spec_gate_id, 0) and lv != gate_max_lv[gid]:
                     spec_gate_id = gid
             if not spec_gate_id:
                 raise ReplyException("你的所有门已经满级")
@@ -1517,7 +1521,7 @@ async def compose_mysekai_door_upgrade_image(ctx: SekaiHandlerContext, qid: int,
     # 指定门
     if spec_gate_id:
         gate_materials = {spec_gate_id: gate_materials[spec_gate_id]}
-        if spec_lvs.get(spec_gate_id, 0) == GATE_MAX_LV:
+        if spec_lvs.get(spec_gate_id, 0) == gate_max_lv[gid]:
             raise ReplyException("查询的门已经满级")
 
     # 统计总和

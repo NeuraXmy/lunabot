@@ -1013,6 +1013,19 @@ def add_omakase_music(music_metas: list[dict]) -> list[dict]:
         music_count = 0
         for item in music_metas:
             if item['difficulty'] in OMAKASE_MUSIC_DIFFS:
+                if any(key not in item for key in (
+                    'music_time', 
+                    'event_rate', 
+                    'base_score', 
+                    'base_score_auto', 
+                    'skill_score_solo', 
+                    'skill_score_auto', 
+                    'skill_score_multi', 
+                    'fever_score', 
+                    'fever_end_time', 
+                    'tap_count'
+                )):
+                    continue
                 omakase['music_time'] += item['music_time']
                 omakase['event_rate'] += item['event_rate']
                 omakase['base_score'] += item['base_score']

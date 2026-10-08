@@ -1031,7 +1031,7 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
     composer        = music["composer"]
     lyricist        = music["lyricist"]
     arranger        = music["arranger"]
-    mv_info         = music['categories']
+    mv_info         = music.get('categories', [])
     publish_time    = datetime.fromtimestamp(music['publishedAt'] / 1000).strftime('%Y-%m-%d %H:%M:%S')
 
     if music['isFullLength']:
@@ -1503,7 +1503,7 @@ async def get_music_audio_length(ctx: SekaiHandlerContext, mid: int) -> Optional
         return timedelta(seconds=length)
     # 尝试从music_meta获取
     music_metas = await music_meta_jsons[ctx.region].get(raise_on_no_data=False)
-    if music_metas and (item := find_by(music_metas, 'music_id', mid)):
+    if music_metas and (item := find_by(music_metas, 'music_id', mid)) and 'music_time' in item:
         length = item['music_time']
     else:
         # 尝试从音频文件获取
