@@ -1643,8 +1643,6 @@ async def compress_ranking_data():
         db_files = glob.glob(db_path)
         for db_file in db_files:
             zip_path = db_file + '.zip'
-            if os.path.exists(zip_path):
-                continue
 
             try:
                 event_id = int(Path(db_file).stem.split('_')[0])
@@ -1660,26 +1658,27 @@ async def compress_ranking_data():
                     if not os.path.exists(csv_path):
                         await save_rankings_to_csv(ctx.region, event_id, csv_path)
 
-                # 压缩
+                # 仅在所有连接已关闭、WAL 已合并后归档并删除。
                 if datetime.now() - end_time > timedelta(days=SK_COMPRESS_THRESHOLD_CFG.get()):
-                    # 归档数据库
                     try:
-                        await archive_database(ctx.region, event_id)
+                        archived = await archive_database(ctx.region, event_id)
                     except Exception as e:
                         logger.warning(f"尝试归档榜线数据库 {db_file} 失败: {get_exc_desc(e)}")
+                        continue
+                    if not archived:
+                        logger.warning(f"榜线数据库尚未完成归档，稍后重试删除: {db_file}")
+                        continue
 
                     def do_zip():
                         with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
                             zf.write(db_file, arcname=Path(db_file).name)
                     await run_in_pool(do_zip)
 
+                    if os.path.exists(db_file + '-wal') or os.path.exists(db_file + '-shm'):
+                        logger.warning(f"压缩前检测到新的 WAL 连接，稍后重试删除: {db_file}")
+                        continue
                     os.remove(db_file)
-                    if os.path.exists(db_file + '-wal'):
-                        os.remove(db_file + '-wal')
-                    if os.path.exists(db_file + '-shm'):
-                        os.remove(db_file + '-shm')
-
-                    logger.info(f"已压缩榜线数据库 {db_file}")
+                    logger.info(f"已归档并删除榜线数据库 {db_file}")
                 
             except Exception as e:
                 logger.warning(f"尝试检查压缩 {db_file} 失败: {get_exc_desc(e)}")

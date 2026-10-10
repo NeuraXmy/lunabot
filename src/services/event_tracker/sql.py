@@ -54,10 +54,13 @@ async def get_conn(region, event_id, create) -> Optional[aiosqlite.Connection]:
 
 
 async def close_conn(region: str):
+    path_prefix = DB_PATH.format(region=region, event_id="")
     for key in list(_conns.keys()):
-        if key.startswith(DB_PATH.format(region=region, event_id="")):
+        if key.startswith(path_prefix):
             await _conns[key].close()
             del _conns[key]
+            event_id = os.path.basename(key).split('_', 1)[0]
+            _created_table_keys.pop(f"{region}_{event_id}", None)
             info(f"关闭sqlite数据库连接 {key} 成功")
 
 
