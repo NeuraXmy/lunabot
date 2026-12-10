@@ -572,6 +572,19 @@ def get_reply_msg(event: MessageEvent) -> Optional[List[dict]]:
         return process_msg_segs(event.reply.message)
     return None
 
+def process_forward_content(segs: list[dict]) -> None:
+    """
+    递归处理forward段内联的content节点，使内层消息段与顶层一样经过兼容处理。
+    内层转发节点不是独立消息，无法再用id调get_forward_msg获取，只能依赖内联content。
+    """
+    for seg in segs:
+        if seg.get('type') != 'forward':
+            continue
+        for node in seg.get('data', {}).get('content') or []:
+            if isinstance(node, dict) and 'message' in node:
+                node['message'] = process_msg_segs(node['message'])
+                process_forward_content(node['message'])
+
 async def get_forward_msg(bot: Bot, forward_id: str) -> dict:
     """
     获取折叠消息
@@ -591,6 +604,7 @@ async def get_forward_msg(bot: Bot, forward_id: str) -> dict:
         result = ret
     for msg in result['messages']:
         msg['message'] = process_msg_segs(msg['message'])
+        process_forward_content(msg['message'])
     return result
 
 def get_msg_sender_name(event: MessageEvent) -> str:

@@ -551,6 +551,8 @@ class TextBox(urwid.ListBox):
 
     def clear_lines(self):
         self.lines.clear()
+        self.set_focus_pending = None
+        self.set_focus_valign_pending = None
 
     def keypress(self, size: tuple[int, int], key: str) -> str | None:
         # if key == 'down':
@@ -1114,6 +1116,8 @@ class Data:
     self_id = None
     # 是否有at和回复自己消息
     has_at_reply = {}
+    # 发送时是否附加配置的消息前缀
+    send_prefix_enabled = True
 gdata = Data()
 
 # 初始化file_db中的数据
@@ -1121,6 +1125,7 @@ def init_data_by_file_db():
     log_box.add_line("正在加载本地数据...")
     local_file_db.load()
     gdata.chat_box_weight = local_file_db.get('chat_box_weight', 75)
+    gdata.send_prefix_enabled = local_file_db.get('send_prefix_enabled', True)
     set_chatbox_weight(gdata.chat_box_weight)
     log_box.add_line("加载本地数据成功")
 
@@ -1188,7 +1193,7 @@ async def init_data_by_server():
 
 
 
-USER_NICKNAME_UPDATE_INTERVAL = timedelta(days=1)
+USER_NICKNAME_UPDATE_INTERVAL = timedelta(days=7)
 USER_NICKNAME_SAVE_INTERVAL = timedelta(hours=1)
 user_nickname_cache: dict[tuple[int, int], tuple[str, datetime]] = {}
 user_nickname_cache_last_save_time = datetime.now()
@@ -1405,9 +1410,13 @@ def get_msg_dict(msg):
 # 打开真正的forward消息
 async def open_forward_chat(gid, seg):
     fid = seg['data']['id']
-    msgs = await rpc_get_forward_msg(gid, fid)
-    # contents = seg['data']['content']
-    # msgs = [get_msg_dict(msg) for msg in contents]
+    # 内层转发节点不是独立消息，无法再用id调get_forward_msg获取（会报“消息已过期或者为内层消息”），
+    # 因此优先使用段内联的content（顶层get_forward_msg返回时已递归带好内层content）
+    contents = seg['data'].get('content')
+    if contents:
+        msgs = [get_msg_dict(msg) for msg in contents]
+    else:
+        msgs = await rpc_get_forward_msg(gid, fid)
     if not msgs:
         log_box.add_line(f"查看聊天记录失败: {fid}")
         return
@@ -1907,11 +1916,13 @@ async def send_msg(msg):
         if not msg: return
 
     if not is_raw:
+        send_prefix = config.get('send_prefix', '') if gdata.send_prefix_enabled else ''
+        send_suffix = config.get('send_suffix', '')
         if isinstance(msg, str):
-            msg = config.get('send_prefix', '') + msg + config.get('send_suffix', '')
+            msg = send_prefix + msg + send_suffix
         else:
-            msg = [{'type': 'text', 'data': {'text': config.get('send_prefix', '')}}] \
-                + msg + [{'type': 'text', 'data': {'text': config.get('send_suffix', '')}}]
+            msg = [{'type': 'text', 'data': {'text': send_prefix}}] \
+                + msg + [{'type': 'text', 'data': {'text': send_suffix}}]
     
     log_box.add_line(f"发送消息到{gdata.cur_group_name}({gdata.cur_group_id}): {limit_str_len(str(msg), 100)}")
     await rpc_send_group_msg_split(gdata.cur_group_id, msg)
@@ -2144,7 +2155,16 @@ async def update_loop():
     # 消息栏按钮
     down_button = CustomButton("[↓]", lambda: chat_box.set_bottom_focus())
     send_button = CustomButton("[双击发送]", double_click_to_send)
-    clear_button = CustomButton("[清空文本]", lambda: cmd_line.clear())
+    clear_button = CustomButton("[清空]", lambda: cmd_line.clear())
+
+    def toggle_send_prefix():
+        gdata.send_prefix_enabled = not gdata.send_prefix_enabled
+        local_file_db.set('send_prefix_enabled', gdata.send_prefix_enabled)
+        status = "开" if gdata.send_prefix_enabled else "关"
+        prefix_button.set_label(f"[前缀:{status}]")
+
+    prefix_status = "开" if gdata.send_prefix_enabled else "关"
+    prefix_button = CustomButton(f"[前缀:{prefix_status}]", toggle_send_prefix)
     image_button = CustomButton("[发送图片]", select_image_file)
     paste_image_button = CustomButton("[粘贴图片]", paste_image_file)
     face_button = CustomButton("[发送表情]", show_hide_face_bar)
@@ -2162,6 +2182,8 @@ async def update_loop():
         (paste_image_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--'), btn_bar.options(width_type='pack')),
         (clear_button, btn_bar.options(width_type='pack')),
+        (urwid.Text('--'), btn_bar.options(width_type='pack')),
+        (prefix_button, btn_bar.options(width_type='pack')),
         (urwid.Text('--------'), btn_bar.options(width_type='pack')),
     ]
 
