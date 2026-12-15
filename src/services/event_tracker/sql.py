@@ -1,34 +1,53 @@
-from .utils import *
-import aiosqlite
+import asyncio
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+import fcntl
+from pathlib import Path
+import sqlite3
+from typing import Optional
 
 RANKING_NAME_LEN_LIMIT = 32
-
-SEKAI_DATA_DIR = "data/sekai"
-DB_PATH = SEKAI_DATA_DIR + "/db/sk_{region}/{event_id}_ranking.db"
-
-_conns: dict[str, aiosqlite.Connection] = {}
-_created_table_keys: dict[str, bool] = {}
+DB_PATH = "data/sekai/db/sk_{region}/{event_id}_ranking.db"
 
 
-async def get_conn(region, event_id, create) -> Optional[aiosqlite.Connection]:
-    path = DB_PATH.format(region=region, event_id=event_id)
-    create_parent_folder(path)
-    if not create and not os.path.exists(path):
-        return None
+def ranking_db_path(region: str, event_id: int) -> Path:
+    return Path(DB_PATH.format(region=region, event_id=event_id))
 
-    global _conns
-    if _conns.get(path) is None:
-        _conns[path] = await aiosqlite.connect(path)
-        await _conns[path].execute("PRAGMA journal_mode=WAL;") 
-        info(f"连接sqlite数据库 {path} 成功")
 
-    conn = _conns[path]
-    
-    cache_key = f"{region}_{event_id}"
-    
-    if not _created_table_keys.get(cache_key):
-        # 建表
-        await conn.execute("""
+@contextmanager
+def ranking_db_lock(path: Path, *, archive: bool = False):
+    """读写可并行；归档独占同一库直至 ZIP 发布并删除源库。"""
+    # 锁文件必须保留，删除后重新创建会让不同进程锁住不同的 inode。
+    with path.with_suffix('.db.lock').open('ab') as lock_file:
+        mode = (fcntl.LOCK_EX | fcntl.LOCK_NB) if archive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(lock_file, mode)
+        except BlockingIOError:
+            if not archive:
+                raise
+            yield False
+        else:
+            yield True
+
+
+def open_existing_db(path: Path, mode: str) -> sqlite3.Connection:
+    return sqlite3.connect(f'{path.resolve().as_uri()}?mode={mode}', uri=True)
+
+
+def _insert_rankings(path: Path, rankings: list['Ranking'], record_until: datetime) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ranking_db_lock(path):
+        if datetime.now() > record_until:
+            return False
+        _write_rankings(path, rankings)
+        return True
+
+
+def _write_rankings(path: Path, rankings: list['Ranking']):
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('PRAGMA journal_mode=WAL;').close()
+        conn.executescript("""
             CREATE TABLE IF NOT EXISTS ranking (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 uid TEXT,
@@ -36,32 +55,17 @@ async def get_conn(region, event_id, create) -> Optional[aiosqlite.Connection]:
                 score INTEGER,
                 rank INTEGER,
                 ts INTEGER
-            )
+            );
+            CREATE INDEX IF NOT EXISTS idx_ranking_rank_ts ON ranking (rank, ts);
+            CREATE INDEX IF NOT EXISTS idx_ranking_uid ON ranking (uid);
         """)
-        # 创建索引
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_ranking_rank_ts 
-            ON ranking (rank, ts)
-        """)
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_ranking_uid 
-            ON ranking (uid)
-        """)
-        await conn.commit()
-        _created_table_keys[cache_key] = True
-
-    return conn
-
-
-async def close_conn(region: str):
-    path_prefix = DB_PATH.format(region=region, event_id="")
-    for key in list(_conns.keys()):
-        if key.startswith(path_prefix):
-            await _conns[key].close()
-            del _conns[key]
-            event_id = os.path.basename(key).split('_', 1)[0]
-            _created_table_keys.pop(f"{region}_{event_id}", None)
-            info(f"关闭sqlite数据库连接 {key} 成功")
+        with conn:
+            conn.executemany("""
+                INSERT INTO ranking (uid, name, score, rank, ts) VALUES (?, ?, ?, ?, ?)
+            """, (
+                (r.uid, r.name[:RANKING_NAME_LEN_LIMIT], r.score, r.rank, r.time.timestamp())
+                for r in rankings
+            ))
 
 
 @dataclass
@@ -95,14 +99,8 @@ class Ranking:
         )
 
 
-async def insert_rankings(region: str, event_id: int, rankings: list[Ranking]):
-    conn = await get_conn(region, event_id, create=True)
-
-    for ranking in rankings:
-        ranking.name = ranking.name[:RANKING_NAME_LEN_LIMIT]
-        await conn.execute("""
-            INSERT INTO ranking (uid, name, score, rank, ts) VALUES (?, ?, ?, ?, ?)
-        """, (ranking.uid, ranking.name, ranking.score, ranking.rank, ranking.time.timestamp()))
-
-    await conn.commit()
+async def insert_rankings(
+    region: str, event_id: int, rankings: list[Ranking], record_until: datetime,
+) -> bool:
+    return await asyncio.to_thread(_insert_rankings, ranking_db_path(region, event_id), rankings, record_until)
 

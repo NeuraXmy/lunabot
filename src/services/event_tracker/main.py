@@ -1,7 +1,7 @@
 from .utils import *
 from .master import MasterDataManager
 from .gameapi import get_gameapi_config, request_gameapi, close_session
-from .sql import insert_rankings, Ranking, close_conn
+from .sql import insert_rankings, Ranking
 from tenacity import retry, wait_fixed, stop_after_attempt
 
 
@@ -153,7 +153,9 @@ class EventTracker:
             return (None, datetime.now().timestamp() - t)
         
 
-    async def update_rankings(self, eid: int, data: dict, is_high_res: bool) -> tuple[int, int, float]:
+    async def update_rankings(
+        self, eid: int, data: dict, is_high_res: bool, record_until: datetime,
+    ) -> tuple[int, int, float]:
         """
         更新总榜或WL单榜，返回 (活动id, 插入数量, 耗时)
         """
@@ -168,31 +170,23 @@ class EventTracker:
                 borders = [item for item in borders if check_ranking_in_high_res(region, item)]
 
             # 和缓存进行比对并更新缓存
-            if region not in latest_rankings_cache:
-                latest_rankings_cache[region] = {}
-            if eid not in latest_rankings_cache[region]:
-                latest_rankings_cache[region][eid] = {}
+            cached_rankings = latest_rankings_cache.setdefault(region, {}).setdefault(eid, {})
 
             # 前100强制更新
             rankings_to_insert: list[Ranking] = top100.copy()
-            for item in top100:
-                latest_rankings_cache[region][eid][item.rank] = item
 
             # borders仅发现任意榜线有更新才更新
-            border_need_update = False
             for item in borders:
-                last = latest_rankings_cache[region][eid].get(item.rank, None)
+                last = cached_rankings.get(item.rank)
                 if not last or last.score != item.score or last.uid != item.uid:
-                    border_need_update = True
+                    rankings_to_insert.extend(borders)
                     break
-            if border_need_update:
-                rankings_to_insert.extend(borders)
-                for item in borders:
-                    latest_rankings_cache[region][eid][item.rank] = item
 
             # 插入数据库
             if rankings_to_insert:
-                await insert_rankings(region, eid, rankings_to_insert)
+                if not await insert_rankings(region, eid, rankings_to_insert, record_until):
+                    return (eid, 0, datetime.now().timestamp() - t)
+                cached_rankings.update((item.rank, item) for item in rankings_to_insert)
 
             return (eid, len(rankings_to_insert), datetime.now().timestamp() - t)
 
@@ -213,14 +207,15 @@ class EventTracker:
         try:
             if not (event := get_current_event(region, fallback="prev")):
                 self.info(f"当前无进行中或已结束活动，跳过榜线更新")
-                await close_conn(region)
                 return ret
-            if datetime.now() > datetime.fromtimestamp(event['aggregateAt'] / 1000 + RECORD_TIME_AFTER_EVENT_END_CFG.get() * 60):
-                self.info(f"当前活动 {event['id']} 已过榜线记录时间，关闭榜线数据库连接")
-                await close_conn(region)
+            record_window = timedelta(minutes=RECORD_TIME_AFTER_EVENT_END_CFG.get())
+            record_until = datetime.fromtimestamp(event['aggregateAt'] / 1000) + record_window
+            if datetime.now() > record_until:
+                self.info(f"当前活动 {event['id']} 已过榜线记录时间，跳过榜线更新")
                 return ret
         except Exception as e:
             self.warning(f"检查当前活动时失败: {get_exc_desc(e)}")
+            return ret
 
         # 清空并非当前活动的缓存榜线数据
         event_id = event['id']
@@ -235,21 +230,18 @@ class EventTracker:
         if not data:
             return ret
 
-        tasks = []
         # 总榜
-        tasks.append(self.update_rankings(event_id, data, is_high_res))
+        tasks = [self.update_rankings(event_id, data, is_high_res, record_until)]
         # WL单榜
         wl_events = get_wl_events(region, event_id)
-        if wl_events and len(wl_events) > 1:
+        if len(wl_events) > 1:
             for wl_event in wl_events:
-                if datetime.now() > datetime.fromtimestamp(wl_event['aggregateAt'] / 1000 + RECORD_TIME_AFTER_EVENT_END_CFG.get() * 60):
+                chapter_until = min(record_until, datetime.fromtimestamp(wl_event['aggregateAt'] / 1000) + record_window)
+                if datetime.now() > chapter_until:
                     continue
-                tasks.append(self.update_rankings(wl_event['id'], data, is_high_res))
+                tasks.append(self.update_rankings(wl_event['id'], data, is_high_res, chapter_until))
 
-        if not tasks: 
-            return ret
-        
-        for event_id, insert_num, cost_time in  await asyncio.gather(*tasks):
+        for event_id, insert_num, cost_time in await asyncio.gather(*tasks):
             ret['inserts'].append({
                 'event_id': event_id,
                 'insert_num': insert_num,

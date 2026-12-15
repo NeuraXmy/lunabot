@@ -26,7 +26,6 @@ from .sk_forecast import (
     save_rankings_to_csv,
     get_local_forecast_history_csv_path,
 )
-import zipfile
 from matplotlib import pyplot as plt
 import matplotlib.dates as mdates
 import matplotlib.colors as mcolors
@@ -1630,6 +1629,7 @@ async def _(ctx: SekaiHandlerContext):
 
 SK_COMPRESS_INTERVAL_CFG = config.item('sk.backup.interval_seconds')
 SK_COMPRESS_THRESHOLD_CFG = config.item('sk.backup.threshold_days')
+SK_RECORD_AFTER_END_CFG = config.item('sk.record_time_after_event_end_minutes')
 SK_PYBD_UPLOAD_ENABLED_CFG = config.item('sk.backup.pybd_upload')
 SK_PYBD_UPLOAD_REMOTE_DIR_CFG = config.item('sk.backup.pybd_remote_dir')
 SK_PYBD_VERBOSE_CFG = config.item('sk.backup.pybd_verbose')
@@ -1637,48 +1637,29 @@ SK_PYBD_VERBOSE_CFG = config.item('sk.backup.pybd_verbose')
 @repeat_with_interval(SK_COMPRESS_INTERVAL_CFG, '备份榜线数据', logger)
 async def compress_ranking_data():
     # 压缩过期榜线数据库
+    record_window = timedelta(minutes=max(0, SK_RECORD_AFTER_END_CFG.get()))
+    archive_window = max(record_window, timedelta(days=SK_COMPRESS_THRESHOLD_CFG.get()))
     for region in ALL_SERVER_REGIONS:
         ctx = SekaiHandlerContext.from_region(region)
         db_path = SEKAI_DATA_DIR + f"/db/sk_{region}/*_ranking.db"
         db_files = glob.glob(db_path)
         for db_file in db_files:
-            zip_path = db_file + '.zip'
-
             try:
-                event_id = int(Path(db_file).stem.split('_')[0])
-                wl_cid = event_id // 1000
-                event_id = event_id % 1000
+                db_event_id = int(Path(db_file).stem.split('_')[0])
+                chapter_no, event_id = divmod(db_event_id, 1000)
                 event = await ctx.md.events.find_by_id(event_id)
                 assert event, f"未找到活动 {event_id}"
                 end_time = datetime.fromtimestamp(event['aggregateAt'] / 1000)
+                elapsed = datetime.now() - end_time
 
                 # 保存已完成的榜线数据供本地预测
-                if datetime.now() > end_time and not wl_cid:
+                if elapsed > record_window and not chapter_no:
                     csv_path = get_local_forecast_history_csv_path(ctx.region, event_id)
                     if not os.path.exists(csv_path):
                         await save_rankings_to_csv(ctx.region, event_id, csv_path)
 
-                # 仅在所有连接已关闭、WAL 已合并后归档并删除。
-                if datetime.now() - end_time > timedelta(days=SK_COMPRESS_THRESHOLD_CFG.get()):
-                    try:
-                        archived = await archive_database(ctx.region, event_id)
-                    except Exception as e:
-                        logger.warning(f"尝试归档榜线数据库 {db_file} 失败: {get_exc_desc(e)}")
-                        continue
-                    if not archived:
-                        logger.warning(f"榜线数据库尚未完成归档，稍后重试删除: {db_file}")
-                        continue
-
-                    def do_zip():
-                        with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-                            zf.write(db_file, arcname=Path(db_file).name)
-                    await run_in_pool(do_zip)
-
-                    if os.path.exists(db_file + '-wal') or os.path.exists(db_file + '-shm'):
-                        logger.warning(f"压缩前检测到新的 WAL 连接，稍后重试删除: {db_file}")
-                        continue
-                    os.remove(db_file)
-                    logger.info(f"已归档并删除榜线数据库 {db_file}")
+                if elapsed > archive_window:
+                    await archive_database(ctx.region, db_event_id)
                 
             except Exception as e:
                 logger.warning(f"尝试检查压缩 {db_file} 失败: {get_exc_desc(e)}")
