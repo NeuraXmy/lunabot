@@ -40,14 +40,16 @@ def get_bot_by_self_id(self_id: int | str) -> Bot | None:
     """
     return nb_get_bots().get(str(self_id), None)
 
-async def aget_group_bot(group_id: int, raise_exc: bool = False) -> Bot | None:
+async def aget_group_bot(group_id: int, raise_exc: bool = False, *, require_enabled: bool = False) -> Bot | None:
     """
-    通过群号获取对应的Bot对象
+    通过群号获取对应的Bot对象；发送主动消息时可仅选择已启用的账号
     """
     group_id = int(group_id)
     bots = get_all_bots()
     valid_bots: list[Bot] = []
     for bot in bots:
+        if require_enabled and check_group_disabled(group_id, bot.self_id):
+            continue
         try:
             group_ids = await get_group_ids(bot)
             if group_id in group_ids:
@@ -808,35 +810,43 @@ def check_in_blacklist(user_id: int):
     blacklist = utils_file_db.get('blacklist', [])
     return int(user_id) in blacklist or int(user_id) in HARDCODED_BLACKLIST_USERS
 
-def check_group_disabled(group_id: int):
+def get_enabled_groups(bot_id: int | str) -> list[int]:
+    groups_by_bot = utils_file_db.get('enabled_groups', {})
+    if isinstance(groups_by_bot, list):
+        # 旧版的共享列表只归属原账号，新账号默认不启用任何群。
+        groups_by_bot = {'1648324990': groups_by_bot}
+        utils_file_db.set('enabled_groups', groups_by_bot)
+    return groups_by_bot.get(str(bot_id), [])
+
+def check_group_disabled(group_id: int, bot_id: int | str):
     """
-    检查群聊是否被全局禁用
+    检查群聊是否未对指定Bot账号启用
     """
-    enabled_groups = utils_file_db.get('enabled_groups', [])
-    return int(group_id) not in enabled_groups
+    return int(group_id) not in get_enabled_groups(bot_id)
 
 def check_group_disabled_by_event(event: MessageEvent):
     """
-    通过event检查群聊是否被全局禁用
+    通过event检查群聊是否未对接收该事件的Bot账号启用
     """
-    if is_group_msg(event) and check_group_disabled(event.group_id):
-        utils_logger.warning(f'取消发送消息到被全局禁用的群 {event.group_id}')
+    if is_group_msg(event) and check_group_disabled(event.group_id, event.self_id):
+        utils_logger.warning(f'取消发送消息到Bot {event.self_id} 未启用的群 {event.group_id}')
         return True
     return False
 
-def set_group_enable(group_id: int, enable: bool):
+def set_group_enable(group_id: int, enable: bool, bot_id: int | str):
     """
-    设置群聊全局启用状态
+    设置指定Bot账号的群聊启用状态
     """
-    enabled_groups = utils_file_db.get('enabled_groups', [])
-    if enable:
-        if int(group_id) not in enabled_groups:
-            enabled_groups.append(int(group_id))
+    group_id = int(group_id)
+    enabled_groups = get_enabled_groups(bot_id)
+    if enable and group_id not in enabled_groups:
+        updated_groups = [*enabled_groups, group_id]
+    elif not enable and group_id in enabled_groups:
+        updated_groups = [gid for gid in enabled_groups if gid != group_id]
     else:
-        if int(group_id) in enabled_groups:
-            enabled_groups.remove(int(group_id))
-    utils_file_db.set('enabled_groups', enabled_groups)
-    utils_logger.info(f'设置群聊 {group_id} 全局启用状态为 {enable}')
+        return
+    utils_file_db.set(f'enabled_groups.{bot_id}', updated_groups)
+    utils_logger.info(f'设置Bot {bot_id} 群聊 {group_id} 的启用状态为 {enable}')
 
 def check_self(event: MessageEvent):
     """
@@ -985,11 +995,11 @@ async def send_msg(handler, event: MessageEvent, message: str):
     return await handler.send(Message(message))
 
 @send_msg_func
-async def send_reply_msg(handler, event: MessageEvent, message: str):
+async def send_reply_msg(handler, event: MessageEvent, message: str, *, check_group_enabled: bool = True):
     """
     发送回复消息
     """
-    if check_group_disabled_by_event(event): return None
+    if check_group_enabled and check_group_disabled_by_event(event): return None
     return await handler.send(Message(f'[CQ:reply,id={event.message_id}]{message}'))
 
 @send_msg_func
@@ -1008,12 +1018,12 @@ async def send_group_msg_by_bot(group_id: int, content: str, bot: Bot = None):
     在event外发送群聊消息
     """
     if bot is None:
-        bot = await aget_group_bot(group_id)
+        bot = await aget_group_bot(group_id, require_enabled=True)
         if bot is None:
-            utils_logger.warning(f'取消发送消息到群 {group_id}，没有可用的bot')
+            utils_logger.warning(f'取消发送消息到群 {group_id}，没有已启用且在群内的Bot')
             return
-    if check_group_disabled(group_id):
-        utils_logger.warning(f'取消发送消息到被全局禁用的群 {group_id}')
+    if check_group_disabled(group_id, bot.self_id):
+        utils_logger.warning(f'取消发送消息到Bot {bot.self_id} 未启用的群 {group_id}')
         return
     if not await check_in_group(bot, group_id):
         utils_logger.warning(f'取消发送消息到未加入的群 {group_id}')
@@ -1180,8 +1190,8 @@ async def send_fold_msg(
     ret = None
     for parts in all_parts:
         contents = parts_to_contents(parts)
-        if group_id and check_group_disabled(group_id):
-            utils_logger.warning(f'取消发送消息到被全局禁用的群 {group_id}')
+        if group_id and check_group_disabled(group_id, bot.self_id):
+            utils_logger.warning(f'取消发送消息到Bot {bot.self_id} 未启用的群 {group_id}')
             return
         selfname = await get_group_member_name(group_id, bot.self_id)
         msg_list = []
@@ -1224,9 +1234,9 @@ async def fold_msg_fallback(
     if method is None:
         method = DEFAULT_FOLD_FALLBACK_METHOD_CFG.get()
     def send(msg: str):
-        if user_id:
-            return send_private_msg_by_bot(user_id, msg)
-        return send_group_msg_by_bot(group_id, msg)
+        if group_id:
+            return send_group_msg_by_bot(group_id, msg, bot=bot)
+        return send_private_msg_by_bot(user_id, msg, bot=bot)
     utils_logger.warning(f'发送折叠消息失败，fallback为发送普通消息(method={method}): {get_exc_desc(e)}')
     if method == 'seperate':
         contents[0] = "（发送折叠消息失败）\n" + contents[0]
@@ -1285,10 +1295,10 @@ async def send_fold_msg_adaptive(
         ret = None
         if group_id:
             for content in contents:
-                ret = await send_group_msg_by_bot(group_id, f'{reply_cq}{content}')
+                ret = await send_group_msg_by_bot(group_id, f'{reply_cq}{content}', bot=bot)
         else:
             for content in contents:
-                ret = await send_private_msg_by_bot(user_id, f'{reply_cq}{content}')
+                ret = await send_private_msg_by_bot(user_id, f'{reply_cq}{content}', bot=bot)
         return ret
     else:
         # 折叠消息
@@ -1932,8 +1942,8 @@ class HandlerContext:
     def asend_msg(self, msg: str):
         return send_msg(self.nonebot_handler, self.event, msg)
 
-    def asend_reply_msg(self, msg: str):
-        return send_reply_msg(self.nonebot_handler, self.event, msg)
+    def asend_reply_msg(self, msg: str, *, check_group_enabled: bool = True):
+        return send_reply_msg(self.nonebot_handler, self.event, msg, check_group_enabled=check_group_enabled)
 
     def asend_at_msg(self, msg: str):
         return send_at_msg(self.nonebot_handler, self.event, msg)
@@ -2306,7 +2316,7 @@ class CmdHandler:
                         return
                     
                     # 检测群聊是否启用
-                    if self.check_group_enabled and is_group_msg(event) and check_group_disabled(event.group_id):
+                    if self.check_group_enabled and is_group_msg(event) and check_group_disabled(event.group_id, bot.self_id):
                         # self.logger.warning(f'取消未启用群聊 {event.group_id} 的指令处理')
                         return
 
@@ -2660,11 +2670,13 @@ async def _(ctx: HandlerContext):
         assert_and_reply(ctx.group_id, "请指定群号")
         group_id = ctx.group_id
     group_name = await get_group_name(ctx.bot, group_id)
-    set_group_enable(group_id, True)
-    return await ctx.asend_reply_msg(f'已启用群聊 {group_name} ({group_id}) BOT服务')
+    set_group_enable(group_id, True, ctx.bot.self_id)
+    return await ctx.asend_reply_msg(
+        f'已启用Bot {ctx.bot.self_id} 在群聊 {group_name} ({group_id}) 的服务', check_group_enabled=False,
+    )
 
 # 设置群聊关闭
-_handler = CmdHandler(['/disable'], utils_logger, check_group_enabled=False)
+_handler = CmdHandler(['/disable'], utils_logger, check_group_enabled=False, only_to_me=True)
 _handler.check_superuser()
 @_handler.handle()
 async def _(ctx: HandlerContext):
@@ -2674,8 +2686,10 @@ async def _(ctx: HandlerContext):
         assert_and_reply(ctx.group_id, "请指定群号")
         group_id = ctx.group_id
     group_name = await get_group_name(ctx.bot, group_id)
-    set_group_enable(group_id, False)
-    return await ctx.asend_reply_msg(f'已禁用群聊 {group_name} ({group_id}) BOT服务')
+    set_group_enable(group_id, False, ctx.bot.self_id)
+    return await ctx.asend_reply_msg(
+        f'已禁用Bot {ctx.bot.self_id} 在群聊 {group_name} ({group_id}) 的服务', check_group_enabled=False,
+    )
 
 # 查看群聊列表的开启状态
 _handler = CmdHandler(['/group status'], utils_logger)
@@ -2684,7 +2698,7 @@ _handler.check_superuser()
 async def _(ctx: HandlerContext):
     enabled_msg = "【已启用的群聊】"
     disabled_msg = "【已禁用的群聊】"
-    enabled_groups = utils_file_db.get("enabled_groups", [])
+    enabled_groups = set(get_enabled_groups(ctx.bot.self_id))
     for group_id in await get_group_ids(ctx.bot):
         group_name = await get_group_name(ctx.bot, group_id)
         if group_id in enabled_groups:

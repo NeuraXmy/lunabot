@@ -160,22 +160,22 @@ async def _(bot: Bot, event: NoticeEvent):
             return
         if event.target_id != event.self_id or event.user_id == event.self_id:
             return
-        if check_group_disabled(event.group_id):
+        if check_group_disabled(event.group_id, bot.self_id):
             return
         
         poke_reply_interval = timedelta(seconds=config.get('group_poke_reply_interval'))
         t = datetime.now()
-        if event.group_id not in group_last_poke_reply_time:
-            group_last_poke_reply_time[event.group_id] = t - poke_reply_interval
-        if t - group_last_poke_reply_time[event.group_id] < poke_reply_interval:
+        key = (bot.self_id, event.group_id)
+        last = group_last_poke_reply_time.get(key)
+        if last is not None and t - last < poke_reply_interval:
             return
-        group_last_poke_reply_time[event.group_id] = t
+        group_last_poke_reply_time[key] = t
 
         imgs = glob.glob("data/alive/poke_reply/*")
         if not imgs:
             return
         img = random.choice(imgs)
-        await send_group_msg_by_bot(event.group_id, await get_image_cq(img))
+        await send_group_msg_by_bot(event.group_id, await get_image_cq(img), bot=bot)
 
     except:
         logger.print_exc("回复戳失败")
