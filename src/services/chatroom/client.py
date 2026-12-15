@@ -65,6 +65,7 @@ TIME_JUMP_THRESHOLD = HEARTBEAT_INTERVAL * 4
 IMAGE_OPEN_COMMAND = 'open -b com.qoder.ide {local_image_path}'
 SERVER_LOG_LINE_LIMIT = 100
 SPLIT_SEND_MSG_LEN = 2 ** 18
+GROUP_NOT_JOINED = "当前群聊未加入"
 
 PALLETE = [
     ('button_label', '', ''),
@@ -666,7 +667,7 @@ def refresh():
     elif layout.body == server_log_box:
         aloop.create_task(update_server_log())
     else:
-        aloop.create_task(enter_group(None))
+        aloop.create_task(refresh_group_chat())
 
 def clear_footer_split_text(seconds=None):
     if seconds is None:
@@ -995,6 +996,9 @@ async def rpc_send_group_msg_split(group_id, msg):
         ret = await session.send_request('upload_group_msg_split', [m, i])
         assert ret == i + 1
         log_box.add_line(f"发送分片消息: {i+1}/{len(msg)}")
+    if find_group_by_id(group_id) is None:
+        set_footer_split_text(GROUP_NOT_JOINED, 2)
+        return
     set_footer_split_text(f"消息发送中...")
     ret = await session.send_request('send_group_msg_split', [group_id, md5, is_str])
     clear_footer_split_text()
@@ -1156,35 +1160,7 @@ async def init_data_by_server():
     gdata.self_id        = server_db.get('self_id', None)
     log_box.add_line("加载位于服务器的用户数据成功")
 
-    log_box.add_line("正在更新群组信息...")
-    
-    new_opened_group = []
-    for g in gdata.opened_group:
-        new_g = None
-        for g2 in gdata.group_list:
-            if g2['group_id'] == g['group_id']:
-                new_g = g2
-                break
-        if new_g:
-            new_opened_group.append(new_g)
-        else:
-            log_box.add_line(f"群组 {g['group_name']} 已经不存在")
-    gdata.opened_group = new_opened_group
-    server_db.set('opened_group', gdata.opened_group)
-
-    gdata.cur_group = None
-    for g in gdata.group_list:
-        if gdata.cur_group_id == g['group_id']:
-            gdata.cur_group = g
-            gdata.cur_group_name = g['group_name']
-            break
-    if gdata.cur_group is None:
-        gdata.cur_group_id, gdata.cur_group_name = None, None
-        log_box.add_line("当前群组不存在")
-    server_db.set('cur_group_id', gdata.cur_group_id)
-    server_db.set('cur_group_name', gdata.cur_group_name)
-    server_db.set('cur_group', gdata.cur_group)
-
+    sync_opened_groups()
     log_box.add_line("更新群组信息成功")
 
 
@@ -1451,10 +1427,41 @@ def get_msg_text(msg):
 
 # 在grouplist中查找群组
 def find_group_by_id(group_id):
-    for group in gdata.group_list:
-        if group['group_id'] == group_id:
+    for group in gdata.group_list or ():
+        if str(group['group_id']) == str(group_id):
             return group
     return None
+
+
+def sync_opened_groups():
+    # 群列表表示当前可用的群，标签页另外保留上次的群名和顺序。
+    gdata.opened_group = [find_group_by_id(g['group_id']) or g for g in gdata.opened_group]
+    gdata.cur_group = find_group_by_id(gdata.cur_group_id)
+    if gdata.cur_group is None:
+        index = find_opened_group_index(gdata.cur_group_id)
+        if index is not None:
+            gdata.cur_group = gdata.opened_group[index]
+    gdata.cur_group_id = gdata.cur_group['group_id'] if gdata.cur_group else None
+    gdata.cur_group_name = gdata.cur_group['group_name'] if gdata.cur_group else None
+
+    for key in ('opened_group', 'cur_group_id', 'cur_group_name', 'cur_group'):
+        value = getattr(gdata, key)
+        if server_db.get(key) != value:
+            server_db.set(key, value)
+
+
+@require_connected
+async def refresh_group_chat():
+    groups = await rpc_get_group_list()
+    if groups is None:
+        log_box.add_line("刷新群组列表失败")
+        return
+    gdata.group_list = groups
+    sync_opened_groups()
+    if gdata.cur_group_id is not None:
+        await enter_group(None)
+    else:
+        show_group_list()
 
 # 定位到某条消息
 def locate_to_msg(msg):
@@ -1653,13 +1660,16 @@ async def add_notice_to_chatbox(notice, box: TextBox=chat_box):
 # 初始化群聊消息
 @require_connected
 async def init_group_msg():
-    new_msg_count = gdata.unread_msg.get(str(gdata.cur_group_id), 0)
+    current_group = gdata.cur_group_id
+    new_msg_count = gdata.unread_msg.get(str(current_group), 0)
     chat_box.clear_lines()
+    if find_group_by_id(current_group) is None:
+        chat_box.add_line(GROUP_NOT_JOINED)
+        return
     chat_box.add_line("消息加载中...")
     log_box.add_line("正在获取群组历史消息...")
-    current_group = gdata.cur_group_id
-    msgs, notices = await rpc_get_group_history_msg_and_notice(gdata.cur_group_id, MSG_HISTORY_LIMIT) or ([], [])
-    if gdata.cur_group_id != current_group:
+    msgs, notices = await rpc_get_group_history_msg_and_notice(current_group, MSG_HISTORY_LIMIT) or ([], [])
+    if gdata.cur_group_id != current_group or find_group_by_id(current_group) is None:
         log_box.add_line("群组已切换")
         return
     log_box.add_line(f"获取到{len(msgs)}条历史消息和{len(notices)}条历史通知")
@@ -1687,10 +1697,13 @@ async def init_group_msg():
 @require_connected
 async def get_group_new_msg():
     # 获取目前的群的新消息
-    if gdata.cur_group_id:
+    current_group = gdata.cur_group_id
+    if find_group_by_id(current_group) is not None:
         new_msg_and_notices = []
 
-        new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(gdata.cur_group_id) or ([], [])
+        new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(current_group) or ([], [])
+        if gdata.cur_group_id != current_group or find_group_by_id(current_group) is None:
+            return
         for msg in new_msgs:
             new_msg_and_notices.append((msg['time'], msg, None))
         for notice in new_notices:
@@ -1710,10 +1723,12 @@ async def get_group_new_msg():
         gdata.has_at_reply[str(gdata.cur_group_id)] = False
 
     # 其他群的新消息
-    for group in gdata.opened_group:
+    for group in tuple(gdata.opened_group):
         group_id = str(group['group_id'])
-        if group_id != str(gdata.cur_group_id):
+        if group_id != str(gdata.cur_group_id) and find_group_by_id(group_id) is not None:
             new_msgs, new_notices = await rpc_get_group_new_msg_and_notice(group['group_id']) or ([], [])
+            if group_id == str(gdata.cur_group_id) or find_group_by_id(group_id) is None:
+                continue
 
             # 更新未读消息数
             if group_id not in gdata.unread_msg:
@@ -1744,11 +1759,29 @@ def find_opened_group_index(group_id):
             return i
     return None
 
+
+@require_connected
+def move_opened_group(group_id, offset):
+    index = find_opened_group_index(group_id)
+    if index is None:
+        return
+    target = index + offset
+    groups = gdata.opened_group
+    if 0 <= target < len(groups):
+        groups[index], groups[target] = groups[target], groups[index]
+        server_db.set('opened_group', groups)
+
+
+async def enter_opened_group(group_id):
+    index = find_opened_group_index(group_id)
+    if index is not None:
+        await enter_group(gdata.opened_group[index])
+
+
 # 进入群组
 @require_connected
 async def enter_group(group):
-    if not gdata.group_list:
-        log_box.add_line("群组列表为空")
+    if gdata.group_list is None or (group is None and gdata.cur_group_id is None):
         return
     hide_server_log_box()
     hide_forward_chat_box()
@@ -1838,6 +1871,15 @@ def switch_self_id(user_id):
 
 # 发送消息
 async def send_msg(msg):
+    group_id = gdata.cur_group_id
+    if group_id is None:
+        set_footer_split_text("未进入群组", 2)
+        return
+    if find_group_by_id(group_id) is None:
+        set_footer_split_text(GROUP_NOT_JOINED, 2)
+        return
+
+    is_raw = False
     if isinstance(msg, str):
         # 匹配纯文本
         is_raw = re.match(r'raw\[(.*?)\]', msg)
@@ -1924,8 +1966,14 @@ async def send_msg(msg):
             msg = [{'type': 'text', 'data': {'text': send_prefix}}] \
                 + msg + [{'type': 'text', 'data': {'text': send_suffix}}]
     
-    log_box.add_line(f"发送消息到{gdata.cur_group_name}({gdata.cur_group_id}): {limit_str_len(str(msg), 100)}")
-    await rpc_send_group_msg_split(gdata.cur_group_id, msg)
+    if gdata.cur_group_id != group_id:
+        set_footer_split_text("群组已切换，取消发送", 2)
+        return
+    if find_group_by_id(group_id) is None:
+        set_footer_split_text(GROUP_NOT_JOINED, 2)
+        return
+    log_box.add_line(f"发送消息到{gdata.cur_group_name}({group_id}): {limit_str_len(str(msg), 100)}")
+    await rpc_send_group_msg_split(group_id, msg)
 
 
 # ------------------------------------ 更新逻辑 ------------------------------------ #
@@ -1950,28 +1998,19 @@ async def reconnect_loop():
                 log_box.add_line("正在连接服务器...")
                 try:
                     set_footer_split_text("正在连接服务器...")
+                    gdata.group_list = None
                     await session.connect()
                     log_box.add_line("连接成功")
                     set_footer_split_text("连接成功", 0.5)
 
                     await init_data_by_server()
 
-                    if not gdata.cur_group_id or not find_group_by_id(gdata.cur_group_id):
-                        log_box.add_line("历史群组不存在")
-
-                        gdata.cur_group_id = None
-                        gdata.cur_group_name = None
-                        gdata.cur_group = None
-                        server_db.set('cur_group_id', None)
-                        server_db.set('cur_group_name', None)
-                        server_db.set('cur_group', None)
-
-                        if len(gdata.opened_group) > 0:
-                            await enter_group(gdata.opened_group[0])
-                        else:
-                            show_group_list()
-                    else:
+                    if gdata.cur_group_id is not None:
                         await enter_group(None)
+                    elif gdata.opened_group:
+                        await enter_group(gdata.opened_group[0])
+                    else:
+                        show_group_list()
 
                     # 初始化过程中可能已经又掉线了，确认一下再开消息循环
                     if not session.is_connected():
@@ -2061,7 +2100,7 @@ async def cmd_loop():
                 show_group_list()
             
             elif cmd == '/reload':
-                await enter_group(None)
+                await refresh_group_chat()
 
             elif cmd == '/rep':
                 if not gdata.cur_group_id:
@@ -2144,6 +2183,14 @@ async def cmd_loop():
             log_box.add_line(f"{traceback.format_exc()}")
         
 
+def make_selected_group_tab(button, group_id):
+    return urwid.Columns([
+        ('pack', CustomButton('【', move_opened_group, [group_id, -1])),
+        ('pack', button),
+        ('pack', CustomButton('】', move_opened_group, [group_id, 1])),
+    ])
+
+
 # ui更新循环
 async def update_loop():
     # 菜单栏按钮
@@ -2224,11 +2271,11 @@ async def update_loop():
                 tab_bar: urwid.Columns = item[0]
                 tab_bar.dividechars = 2
                 tab_bar.contents.clear()
-                for i, group in enumerate(gdata.opened_group[cur_group:cur_group+line_group_num]):
-                    button_text = ""
-                    if group['group_id'] == gdata.cur_group_id:
-                        name = limit_str_len(group['group_name'], 32)
-                        button_text = f'【{name}】'
+                for group in gdata.opened_group[cur_group:cur_group+line_group_num]:
+                    group_id = group['group_id']
+                    selected = str(group_id) == str(gdata.cur_group_id)
+                    if selected:
+                        button_text = limit_str_len(group['group_name'], 32)
                     else:
                         name = limit_str_len(group['group_name'], 8)
                         unread_count = gdata.unread_msg.get(str(group['group_id']), 0)
@@ -2241,16 +2288,18 @@ async def update_loop():
                             unread_str = unread_str.replace(')', '@)')
                         if gdata.has_watch_unread.get(str(group['group_id']), False):
                             unread_str = unread_str.replace(')', '!)')
-                        button_text += f'{name}{unread_str}'
+                        button_text = f'{name}{unread_str}'
 
-                    if group['group_id'] in group_buttons:
-                        button = group_buttons[group['group_id']]
+                    button_key = str(group_id)
+                    if button_key in group_buttons:
+                        button = group_buttons[button_key]
                         button.set_label(button_text)
                     else:
-                        button = CustomButton(button_text, enter_group, [group])
-                        group_buttons[group['group_id']] = button
+                        button = CustomButton(button_text, enter_opened_group, [group_id])
+                        group_buttons[button_key] = button
 
-                    tab_bar.contents.append((button, tab_bar.options(width_type='pack')))
+                    tab = make_selected_group_tab(button, group_id) if selected else button
+                    tab_bar.contents.append((tab, tab_bar.options(width_type='pack')))
                 cur_group += line_group_num
 
             # 更新表情
@@ -2323,7 +2372,7 @@ def global_keypress(key):
         gdata.chat_box_weight += 5
         set_chatbox_weight(gdata.chat_box_weight)
     elif key == 'ctrl n':
-        if not gdata.group_list or not session.is_connected(): return
+        if gdata.group_list is None or not session.is_connected(): return
         if len(gdata.opened_group) == 0: return
         index = find_opened_group_index(gdata.cur_group_id)
         if index is None: return
