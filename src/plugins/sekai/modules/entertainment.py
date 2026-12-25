@@ -12,6 +12,7 @@ from .music import (
     get_music_diff_info,
 )
 from .chart import generate_music_chart
+from .profile import get_uid_and_check_verified
 from .card import (
     get_card_image, 
     has_after_training, 
@@ -474,6 +475,41 @@ async def _(ctx: SekaiHandlerContext):
     limit = daily_limits.get(group_id, DEFAULT_ENTERTAINMENT_DAILY_LIMIT)
     usage = daily_usages.get(group_id, 0)
     await ctx.asend_reply_msg(f"本群今日娱乐功能使用次数：{usage}/{limit}次")
+
+
+# 导出游戏记录
+pjsk_export = SekaiCmdHandler(["/pjsk导出"], parse_uid_arg=False)
+pjsk_export.check_cdrate(cd).check_wblist(gbl)
+@pjsk_export.handle()
+async def _(ctx: SekaiHandlerContext):
+    uid = await get_uid_and_check_verified(ctx)
+    path = Path(f"/root/program/qqbot/sssekai/data/{ctx.region}/suite_rec/{uid}.json")
+
+    try:
+        try:
+            data = await run_in_pool(path.read_bytes)
+        except FileNotFoundError:
+            return await ctx.asend_reply_msg("找不到你的记录数据")
+
+        mail_config = global_config.get("exception_mail")
+        await asend_mail(
+            subject="PJSK 游戏记录导出",
+            recipient=f"{ctx.user_id}@qq.com",
+            body="你的 PJSK 游戏记录见附件。",
+            smtp_server=mail_config['host'],
+            port=mail_config['port'],
+            username=mail_config['user'],
+            password=mail_config['pass'],
+            from_email=mail_config.get('from', mail_config['user']),
+            use_tls=mail_config.get('use_tls', False),
+            logger=logger,
+            json_attachment=(path.name, data),
+        )
+    except Exception:
+        logger.print_exc("发送 PJSK 记录导出邮件失败")
+        return await ctx.asend_reply_msg("邮件发送失败")
+
+    await ctx.asend_reply_msg("已成功发送至qq邮箱")
 
 
 # 猜曲封

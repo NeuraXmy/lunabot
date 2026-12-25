@@ -1362,6 +1362,7 @@ async def asend_mail(
     from_email: str,
     logger: 'Logger',
     use_tls: bool,
+    json_attachment: Optional[Tuple[str, bytes]] = None,
 ):
     """
     异步发送邮件
@@ -1374,6 +1375,9 @@ async def asend_mail(
     message["To"] = recipient
     message["Subject"] = subject
     message.set_content(body)
+    if json_attachment is not None:
+        filename, content = json_attachment
+        message.add_attachment(content, maintype="application", subtype="json", filename=filename)
     await aiosmtplib.send(
         message,
         hostname=smtp_server,
