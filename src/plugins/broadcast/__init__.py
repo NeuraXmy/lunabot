@@ -130,6 +130,31 @@ async def _(ctx: HandlerContext):
     return await ctx.asend_reply_msg(f'添加广播 {name} 成功')
 
 
+bc_addgroup = CmdHandler(['/broadcast addgroup', '/bc addgroup'], logger, check_group_enabled=False)
+bc_addgroup.check_group().check_superuser()
+@bc_addgroup.handle()
+async def _(ctx: HandlerContext):
+    args = ctx.get_args().split()
+    assert_and_reply(len(args) >= 2, '用法：/bc addgroup 广播组名 群号1 群号2 ...')
+    name, *group_ids = args
+    bc = file_db.get('bc', {})
+    assert_and_reply(name in bc, f'没有名为 {name} 的广播')
+
+    guids = []
+    for group_id in group_ids:
+        assert_and_reply(re.fullmatch(r'[1-9][0-9]*', group_id), f'无效的群号：{group_id}')
+        guids.append(f'group_{group_id}')
+
+    subscribers = bc[name]
+    added = [guid for guid in dict.fromkeys(guids) if guid not in subscribers]
+    if not added:
+        return await ctx.asend_reply_msg(f'这些群聊已订阅广播 {name}')
+
+    subscribers.extend(added)
+    file_db.set('bc', bc)
+    return await ctx.asend_reply_msg(f'已将 {len(added)} 个群聊添加到广播组 {name}')
+
+
 bc_del = CmdHandler(['/broadcast del', '/bc del'], logger)
 bc_del.check_cdrate(cd).check_wblist(gbl).check_superuser()
 @bc_del.handle()
