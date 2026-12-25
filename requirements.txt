@@ -28,20 +28,13 @@ tencentcloud-sdk-python
 ffmpeg-python
 pdf2image   # also need to install poppler-utils
 uvloop
-svgwrite
 setproctitle
 bypy
 colour-science
-opencv-python
 zstandard
 aiosqlite
-rapidfuzz
-sekai_deck_recommend_cpp
-pydub
-audioop-lts
 yappi
 brotli
-scipy
 mistune
 psutil<7.0.0
 

@@ -30,7 +30,6 @@ timer:
   enable: false
   log_prefix:
     - handler
-    - sekaihandler
 
 group_member_name_cache_expire_seconds: 300   # 群成员名称缓存过期时间（秒）
 stranger_name_cache_expire_seconds: 300       # 陌生人名称缓存过期时间（秒）

@@ -45,7 +45,3 @@ Note: This project is for reference and learning purposes only, and is **not** a
 - Start the project using nonebot2 cli command: `nb run`.
 
 - Send a message `@yourbot /enable` to enable the bot in the group.
-
-- (Optional) Start the Sekai Deck Recommendation Service: [README.md](./src/services/deck_recommender/README.md)
-
-
