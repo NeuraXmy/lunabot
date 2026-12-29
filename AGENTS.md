@@ -3,7 +3,8 @@
 ## 开始开发
 
 - 先用 `git status -sb` 确认分支和已有改动，保留用户的工作。阅读 `README.md`、`pyproject.toml`、相关插件及对应的 `helps/` 文档。
-- 本项目基于 NoneBot2 和 OneBot V11。先查找同类功能，再阅读 `src/plugins/utils/` 和 `src/plugins/common/` 中实际调用的实现。插件开发步骤和基米包播报示例见 [docs/dev/plugins.md](docs/dev/plugins.md)。
+- 本项目基于 NoneBot2 和 OneBot V11。先查找同类功能，再阅读 `src/plugins/utils/` 和 `src/plugins/common/` 中实际调用的实现。通用开发规范和插件索引见 [docs/dev/plugins.md](docs/dev/plugins.md)。
+- 每个功能插件单独维护 `docs/dev/<插件名>.md`，同一插件的不同功能按章节组织。新增文档时更新插件索引，修改功能时同步维护对应章节。
 
 ## 修改代码
 

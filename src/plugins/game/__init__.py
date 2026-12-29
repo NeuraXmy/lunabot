@@ -10,6 +10,7 @@ gbl = get_group_black_list(file_db, logger, 'game')
 # ================================ 基米包更新播报 ================================ #
 
 hajimi_sub = GroupSubHelper('hajimi', file_db, logger)
+hajimi_update_lock = asyncio.Lock()
 
 
 # 获取基米包更新列表截图
@@ -34,8 +35,14 @@ async def get_hajimi_update_image(version: str) -> bytes:
 
 # 检查基米包更新
 @repeat_with_interval(15 * 60, '基米包更新播报', logger)
-async def check_hajimi_update():
-    group_ids = [gid for gid in hajimi_sub.get_all() if gbl.check_id(gid)]
+async def check_hajimi_update(group_id: int = None):
+    # 避免订阅时的检查和定时检查同时播报
+    async with hajimi_update_lock:
+        group_ids = hajimi_sub.get_all() if group_id is None else [group_id]
+        await push_hajimi_update([gid for gid in group_ids if gbl.check_id(gid)])
+
+
+async def push_hajimi_update(group_ids: list[int]):
     if not group_ids:
         return
 
@@ -76,7 +83,11 @@ sub_hajimi.check_group().check_wblist(gbl).check_superuser()
 async def _(ctx: HandlerContext):
     if not hajimi_sub.sub(ctx.group_id):
         return await ctx.asend_reply_msg('本群已订阅基米包更新播报')
-    return await ctx.asend_reply_msg('本群订阅基米包更新播报成功')
+    await ctx.asend_reply_msg('本群订阅基米包更新播报成功')
+    try:
+        await check_hajimi_update(ctx.group_id)
+    except Exception as e:
+        logger.print_exc(f"群 {ctx.group_id} 订阅后检查基米包更新失败")
 
 
 # 取消订阅基米包更新
