@@ -2659,37 +2659,41 @@ async def _(ctx: HandlerContext):
 
     return await ctx.asend_reply_msg(msg_on + '\n' + msg_off)
 
+# 设置群聊开启/关闭，支持批量指定群号
+async def _set_groups_enable(ctx: HandlerContext, enable: bool):
+    args = ctx.get_args().split()
+    if args:
+        group_ids = []
+        for arg in args:
+            assert_and_reply(arg.isdigit(), f"群号格式错误: {arg}")
+            group_ids.append(int(arg))
+    else:
+        assert_and_reply(ctx.group_id, "请指定群号")
+        group_ids = [ctx.group_id]
+    action = '启用' if enable else '禁用'
+    msgs = []
+    for group_id in group_ids:
+        try:
+            group_name = await get_group_name(ctx.bot, group_id)
+        except Exception:
+            group_name = str(group_id)
+        set_group_enable(group_id, enable, ctx.bot.self_id)
+        msgs.append(f'已{action}Bot {ctx.bot.self_id} 在群聊 {group_name} ({group_id}) 的服务')
+    return await ctx.asend_reply_msg('\n'.join(msgs), check_group_enabled=False)
+
 # 设置群聊开启
 _handler = CmdHandler(['/enable'], utils_logger, check_group_enabled=False, only_to_me=True)
 _handler.check_superuser()
 @_handler.handle()
 async def _(ctx: HandlerContext):
-    args = ctx.get_args().strip()
-    try: group_id = int(args)
-    except: 
-        assert_and_reply(ctx.group_id, "请指定群号")
-        group_id = ctx.group_id
-    group_name = await get_group_name(ctx.bot, group_id)
-    set_group_enable(group_id, True, ctx.bot.self_id)
-    return await ctx.asend_reply_msg(
-        f'已启用Bot {ctx.bot.self_id} 在群聊 {group_name} ({group_id}) 的服务', check_group_enabled=False,
-    )
+    return await _set_groups_enable(ctx, True)
 
 # 设置群聊关闭
 _handler = CmdHandler(['/disable'], utils_logger, check_group_enabled=False, only_to_me=True)
 _handler.check_superuser()
 @_handler.handle()
 async def _(ctx: HandlerContext):
-    args = ctx.get_args().strip()
-    try: group_id = int(args)
-    except: 
-        assert_and_reply(ctx.group_id, "请指定群号")
-        group_id = ctx.group_id
-    group_name = await get_group_name(ctx.bot, group_id)
-    set_group_enable(group_id, False, ctx.bot.self_id)
-    return await ctx.asend_reply_msg(
-        f'已禁用Bot {ctx.bot.self_id} 在群聊 {group_name} ({group_id}) 的服务', check_group_enabled=False,
-    )
+    return await _set_groups_enable(ctx, False)
 
 # 查看群聊列表的开启状态
 _handler = CmdHandler(['/group status'], utils_logger)
