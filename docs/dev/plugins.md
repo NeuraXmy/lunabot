@@ -40,3 +40,4 @@
 
 - [游戏服务（game）](./game.md)
 - [图片处理服务（imgtool）](./imgtool.md)
+- [群消息记录服务（record）](./record.md)

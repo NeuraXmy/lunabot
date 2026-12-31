@@ -1,5 +1,6 @@
 from ..utils import *
 import aiosqlite
+from .codec import encode_content, decode_content
 
 config = Config('record')
 logger = get_logger("Record")
@@ -78,7 +79,7 @@ async def get_conn(group_id: int | list[int]):
 # 插入到消息表
 async def insert_msg(group_id, time: datetime, msg_id: int, user_id: int, nickname: str, msg: dict):
     time = time.timestamp()
-    content = dumps_json(msg)
+    content = encode_content(msg)
 
     conn = await get_conn(group_id)
     insert_query = f'''
@@ -109,7 +110,7 @@ async def insert_msgs(msgs: list):
             msg_id = msg['msg_id']
             user_id = msg['user_id']
             nickname = msg['nickname']
-            content = dumps_json(msg['msg'])
+            content = encode_content(msg['msg'])
             values.append((time, msg_id, user_id, nickname, content))
         await conn.executemany(insert_query, values)
 
@@ -124,7 +125,7 @@ def msg_row_to_ret(row):
         "msg_id": row[2],
         "user_id": row[3],
         "nickname": row[4],
-        "msg": loads_json(row[5])
+        "msg": decode_content(row[5])
     }
 
 # 获取消息表中的所有消息
@@ -222,7 +223,7 @@ async def query_msg_before(group_id: int, time: datetime, limit: int):
 # 插入到通知表
 async def insert_notice(group_id: int, time: datetime, notice_type: str, content: dict):
     time = time.timestamp()
-    content = dumps_json(content)
+    content = encode_content(content)
     conn = await get_conn(group_id)
     await conn.execute(f"""
         INSERT INTO {NOTICE_TABLE_NAME.format(group_id)} (time, notice_type, content)
@@ -250,7 +251,7 @@ async def insert_notices(notices: list):
         for notice in notices:
             time = notice['time']
             notice_type = notice['notice_type']
-            content = dumps_json(notice['content'])
+            content = encode_content(notice['content'])
             values.append((time, notice_type, content))
         await conn.executemany(insert_query, values)
     await conn.commit()
@@ -263,7 +264,7 @@ def notice_row_to_ret(row):
         "id": row[0],
         "time": datetime.fromtimestamp(row[1]),
         "notice_type": row[2],
-        "content": loads_json(row[3])
+        "content": decode_content(row[3])
     }
 
 # 获取通知表中的所有通知
