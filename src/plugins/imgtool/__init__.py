@@ -198,27 +198,11 @@ class ImageOperation:
             raise ReplyException(msg.strip())
         
         def apply_limit(img: Union[Image.Image, List[Image.Image]]):
-            if isinstance(img, Image.Image) and not is_animated(img):
-                w, h = img.size
-                img = limit_image_by_pixels(img, self.input_limit)
-                new_w, new_h = img.size
-                if (w, h) != (new_w, new_h):
-                    logger.info(f"图片操作 {self.name} 对超限输入进行缩放 {w}x{h} -> {new_w}x{new_h}")
-            else:
-                is_single_gif = False
-                if isinstance(img, Image.Image):
-                    is_single_gif = True
-                    duration = get_gif_duration(img)
-                    img = gif_to_frames(img)
-                
-                w, h, n = img[0].size[0], img[0].size[1], len(img)
-                img = limit_image_by_pixels(img, self.input_limit)
-                new_w, new_h, new_n = img[0].size[0], img[0].size[1], len(img)
-
-                if (n, w, h) != (new_n, new_w, new_h):
-                    logger.info(f"图片操作 {self.name} 对超限输入进行缩放 {n}x{w}x{h} -> {new_n}x{new_w}x{new_h}")
-                if is_single_gif:
-                    img = frames_to_gif(img, int(duration * new_n / n))
+            pixels = get_image_pixels(img)
+            if pixels <= self.input_limit:
+                return img
+            img = limit_image_by_pixels(img, self.input_limit)
+            logger.info(f"图片操作 {self.name} 对超限输入进行缩放 {pixels} -> {get_image_pixels(img)} 像素")
             return img
 
         def process_image(img):
@@ -228,11 +212,18 @@ class ImageOperation:
             elif self.process_type == 'batch':
                 if img_type == ImageType.Animated:
                     frames = gif_to_frames(img)
-                    frames = apply_limit(frames)
-                    frames = [self.operate(f, args, img_type, i, img.n_frames) for i, f in enumerate(frames)]
-                    return frames_to_gif(frames, get_gif_duration(img))
+                    limited = apply_limit(frames)
+                    durations = [get_gif_duration(f) for f in limited]
+                    output = [self.operate(f, args, img_type, i, len(limited)) for i, f in enumerate(limited)]
+                    if limited is frames and hasattr(img, 'encoded_gif') and output == frames:
+                        img.seek(0)
+                        return img
+                    return frames_to_gif(output, durations)
                 else:
-                    return self.operate(apply_limit(img), args, img_type)
+                    output = self.operate(apply_limit(img), args, img_type)
+                    if hasattr(img, 'encoded_gif') and output == img.copy():
+                        return img
+                    return output
         
         img_type = ImageType.get_type(img)
         logger.info(f"执行图片操作:{self.name} 输入类型:{img_type} 参数:{args}")
@@ -422,11 +413,15 @@ async def operate_image(ctx: HandlerContext) -> Image.Image:
         
     logger.info(f"{len(ops)}个图片操作全部执行完毕")
 
+    # 仅复用当前操作生成的 GIF，通用发送接口仍按 PIL 对象的实际像素处理。
+    async def send_image(image):
+        return await get_image_cq(getattr(image, 'encoded_gif', image))
+
     if isinstance(img, list):
-        msgs = [f"{await get_image_cq(item)}#{i}" for i, item in enumerate(img)]
+        msgs = [f"{await send_image(item)}#{i}" for i, item in enumerate(img)]
         return await ctx.asend_fold_msg(msgs)
     else:
-        return await ctx.asend_reply_msg(await get_image_cq(img))
+        return await ctx.asend_reply_msg(await send_image(img))
 
 # 图片操作Handler
 img_op = CmdHandler(["/img", "/imgtool"], logger, priority=1)
@@ -505,12 +500,11 @@ gif 0.8 使用优化算法以80%不透明度阈值生成GIF
     def operate(self, img: Image.Image, args: dict=None, image_type: ImageType=None, frame_idx: int=0, total_frame: int=1) -> Image.Image:
         if is_animated(img):
             return img
-        with TempFilePath("gif") as tmp_path:
-            if args['opt']:
-                save_transparent_static_gif(img, tmp_path, args['threshold'])
-            else:
-                img.convert('RGBA').save(tmp_path, save_all=True, append_images=[], duration=0, loop=0)
-            return open_image(tmp_path)
+        if args['opt']:
+            return frames_to_gif([img], 50, args['threshold'])
+        buffer = io.BytesIO()
+        img.convert('RGBA').save(buffer, format='GIF', save_all=True, duration=0, loop=0)
+        return open_image_bytes(buffer.getvalue())
 
 class PngOperation(ImageOperation):
     def __init__(self):
@@ -633,7 +627,7 @@ class BackOperation(ImageOperation):
     def operate(self, img: Image.Image, args: dict=None, image_type: ImageType=None, frame_idx: int=0, total_frame: int=1) -> Image.Image:
         frames = gif_to_frames(img)
         frames.reverse()
-        return frames_to_gif(frames, get_gif_duration(img))
+        return frames_to_gif(frames, [get_gif_duration(f) for f in frames])
 
 class SpeedOperation(ImageOperation):
     def __init__(self):
@@ -841,12 +835,7 @@ fan r 0.5x: 逆时针旋转，旋转速度为0.5倍
             rotated_img = img.copy().convert('RGBA').rotate(angle, expand=False)
             new_img.paste(rotated_img, (0, 0), rotated_img)
             frames.append(new_img)
-        try:
-            tmp_path = create_parent_folder(f"data/imgtool/tmp/{rand_filename('gif')}")
-            save_transparent_gif(frames, 20, tmp_path)
-            return Image.open(tmp_path)
-        finally:
-            remove_file(tmp_path)
+        return frames_to_gif(frames, 20)
 
 class FlowOperation(ImageOperation):
     def __init__(self):
@@ -897,12 +886,7 @@ flow 2x: 流动速度为2倍
                 new_img.paste(img, (0, int(height - i / frame_count * height)))
                 new_img.paste(img, (0, int(height - i / frame_count * height) - height))
             frames.append(new_img)
-        try:
-            tmp_path = create_parent_folder(f"data/imgtool/tmp/{rand_filename('gif')}")
-            save_transparent_gif(frames, 20, tmp_path)
-            return Image.open(tmp_path)
-        finally:
-            remove_file(tmp_path)
+        return frames_to_gif(frames, 20)
 
 class ConcatOperation(ImageOperation):
     def __init__(self):
@@ -951,12 +935,7 @@ stack 10: 以fps为10堆叠
             # resize to first frame size
             img = imgs[i].resize((w, h))
             frames.append(img)
-        try:
-            tmp_path = create_parent_folder(f"data/imgtool/tmp/{rand_filename('gif')}")
-            save_transparent_gif(frames, int(1000 / fps), tmp_path)
-            return Image.open(tmp_path)
-        finally:
-            remove_file(tmp_path)
+        return frames_to_gif(frames, int(1000 / fps))
 
 class ExtractOperation(ImageOperation):
     def __init__(self):
@@ -1255,6 +1234,7 @@ cutout ai: 使用AI模型抠图
         else:
             frames = [img]
 
+        durations = [get_gif_duration(f) for f in frames]
         if args['method'] == 'floodfill':
             frames = cutout_image(frames, args['tolerance']).image
         elif args['method'] == 'ai':
@@ -1263,7 +1243,7 @@ cutout ai: 使用AI模型抠图
                 frames[i] = remove(frames[i])
 
         if is_animated(img):
-            return frames_to_gif(frames, get_gif_duration(img))
+            return frames_to_gif(frames, durations)
         else:
             return frames[0]
 
@@ -1295,10 +1275,11 @@ shrink 10 +10: 裁剪透明部分，透明度阈值为10，并在裁剪区域外
         else:
             frames = [img]
 
+        durations = [get_gif_duration(f) for f in frames]
         frames = shrink_image(frames, args['alpha_threshold'], args['edge']).image
 
         if is_animated(img):
-            return frames_to_gif(frames, get_gif_duration(img))
+            return frames_to_gif(frames, durations)
         else:
             return frames[0]
 

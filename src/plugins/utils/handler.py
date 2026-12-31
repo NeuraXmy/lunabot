@@ -405,32 +405,39 @@ async def get_image_cq(
     """
     获取图片的cq码用于发送
     """
-    args = (allow_error, logger, low_quality, quality)
     try:
-        # 如果是远程图片
+        # 只有刚读取的 GIF 能直接复用。外部传入的 PIL 对象可能已被原地修改。
+        source = None
         if isinstance(image, str) and image.startswith("http"):
             if send_url_as_is:
                 return f'[CQ:image,file={image}]'
             image = await download_image(image)
-            return await get_image_cq(image, *args)
-        # 如果是bytes
-        if isinstance(image, bytes):
-            image = Image.open(io.BytesIO(image))
-            return await get_image_cq(image, *args)
-        # 如果是本地路径
-        if isinstance(image, str):
+            source = getattr(image, 'encoded_gif', None)
+        elif isinstance(image, bytes):
+            source = image
+            image = Image.open(io.BytesIO(source))
+        elif isinstance(image, str):
             if not os.path.exists(image):
                 raise Exception(f'图片文件不存在: {image}')
             if send_url_as_is:
                 return f'[CQ:image,file=file://{os.path.abspath(image)}]'
-            image = open_image(image)
-            return await get_image_cq(image, *args)
+            source = image
+            image = open_image(source, load=False)
 
-        is_gif_img = is_animated(image) or image.mode == 'P'
+        reuse_gif = source is not None and image.format == 'GIF'
+        is_gif_img = reuse_gif or is_animated(image) or image.mode == 'P'
         ext = 'gif' if is_gif_img else ('jpg' if low_quality else 'png')
         with TempFilePath(ext, remove_after=timedelta(minutes=global_config.get('msg_send.tmp_img_keep_minutes'))) as tmp_path:
-            if ext == 'gif':
-                save_transparent_gif(gif_to_frames(image), get_gif_duration(image), tmp_path)
+            if reuse_gif:
+                # 源文件可能在消息发出前被删除，仍需复制到延时清理的发送目录。
+                image.close()
+                if isinstance(source, bytes):
+                    Path(tmp_path).write_bytes(source)
+                else:
+                    shutil.copyfile(source, tmp_path)
+            elif ext == 'gif':
+                frames = gif_to_frames(image)
+                save_transparent_gif(frames, [get_gif_duration(f) for f in frames], tmp_path)
             elif ext == 'jpg':
                 image = image.convert('RGB')
                 image.save(

@@ -1116,6 +1116,13 @@ def plt_fig_to_image(fig, transparent=True, tight=False) -> Image.Image:
     img.load()
     return img
 
+def open_image_bytes(data: bytes) -> Image.Image:
+    image = Image.open(io.BytesIO(data))
+    # 仅在调用方能确定图像没有被原地修改时复用。
+    if image.format == 'GIF':
+        image.encoded_gif = data
+    return image
+
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(1), reraise=True)
 async def download_image(image_url, force_http=False) -> Image.Image:
     """
@@ -1128,7 +1135,7 @@ async def download_image(image_url, force_http=False) -> Image.Image:
             utils_logger.error(f"下载图片 {image_url} 失败: {resp.status} {resp.reason}")
             raise HttpError(resp.status, f"下载图片 {image_url} 失败")
         image = await resp.read()
-        return Image.open(io.BytesIO(image))
+        return open_image_bytes(image)
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(1), reraise=True)
 async def download_and_convert_svg(svg_url: str) -> Image.Image:
@@ -1270,13 +1277,13 @@ def concat_images(images: List[Image.Image], mode) -> Image.Image:
     else:
         raise Exception('concat mode must be v/h/g')
 
-def frames_to_gif(frames: List[Image.Image], duration: int = 100, alpha_threshold: float = 0.5) -> Image.Image:
+def frames_to_gif(frames: List[Image.Image], duration: int | list[int] = 100, alpha_threshold: float = 0.5) -> Image.Image:
     """
     将帧列表转换为透明GIF图像
     """
-    with TempFilePath('gif') as path:
-        save_transparent_gif(frames, duration, path, alpha_threshold)
-        return open_image(path)
+    buffer = io.BytesIO()
+    save_transparent_gif(frames, duration, buffer, alpha_threshold)
+    return open_image_bytes(buffer.getvalue())
 
 def save_video_first_frame(video_path: str, save_path: str):
     """
