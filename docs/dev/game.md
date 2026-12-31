@@ -24,6 +24,6 @@
 
 ### 复核方法
 
-- 在项目 Python 环境中初始化 NoneBot 并加载 `nonebot_plugin_apscheduler`。读取公告后直接调用 `get_hajimi_update_image(version)`，把返回的 PNG 字节写到仓库外，无需连接 QQ。
+- 在项目 Python 环境中初始化 NoneBot 并加载 `nonebot_plugin_apscheduler`。读取公告后直接调用 `get_hajimi_update_image(version)`，把返回的 PNG 字节写到 `sandbox/` 下，无需连接 QQ。
 - 将图片标题、分组条数和末条内容与接口数据对照。站点改版时优先检查公告导航、列表控件及滚动区域。
 - 用临时数据库和模拟发送验证新订阅只检查本群、重复订阅不触发检查，以及订阅检查和定时任务同时触发时同一群只收到一次播报。
