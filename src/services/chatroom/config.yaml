@@ -1,6 +1,10 @@
 server:
+  # host 支持两种写法：
+  # 1. 纯主机名/IP，配合下方 port 使用，如 'x.x.x.x' + port: 24444
+  # 2. 完整链接（可不带端口），如 'wss://example.com/chatroom' 或 'example.com/chatroom'
+  #    不带协议头且未填 port 时默认走 wss(443)，适用于 nginx 反代接入
   host: 'x.x.x.x'
-  port: 123456
+  port: 24444   # host 为完整链接或无端口反代接入时可省略此项
   token: xxx
   log_url: "https://x.x.x.x/log"
   

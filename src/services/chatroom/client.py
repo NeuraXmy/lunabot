@@ -38,9 +38,21 @@ except Exception as exc:
 CLIENT_NAME = 'chatclient'  
 FILE_DB_PATH = config['file_db_path']
 SERVER_HOST = config['server']['host']
-SERVER_PORT = config['server']['port']
+SERVER_PORT = config['server'].get('port')
 SERVER_TOKEN = config['server']['token']
 SERVER_LOG_URL = config['server']['log_url']
+
+def build_server_url(host, port):
+    # host 支持直接填写完整 ws/wss 链接（可不带端口，如 wss://example.com/chatroom）
+    host = str(host).strip()
+    if '://' in host:
+        return host
+    if port:
+        return f'ws://{host}:{port}'
+    # 未指定端口时视为经 nginx 等反代接入，默认走 wss(443)
+    return f'wss://{host}'
+
+SERVER_URL = build_server_url(SERVER_HOST, SERVER_PORT)
 RECONNECT_INTERVAL = 5
 UPDATE_INTERVAL = 1 / 15
 MSG_GET_INTERVAL = 0.5
@@ -739,9 +751,8 @@ def _find_unrecoverable_local_error(exc) -> bool:
 
 
 class Session:
-    def __init__(self, host, port, token):
-        self.host = host
-        self.port = port
+    def __init__(self, url, token):
+        self.url = url
         self.token = token
         self.session = None
         self.ws_client = None
@@ -792,7 +803,7 @@ class Session:
             # 旧 socket 释放不完整时立刻再 connect，asyncio 上易出现 Errno 9（EBADF）
             await asyncio.sleep(0.1)
             ws = aiorpcx.connect_ws(
-                f'ws://{self.host}:{self.port}',
+                self.url,
                 max_size=WS_MAX_SIZE,
                 open_timeout=CONNECT_TIMEOUT,
                 close_timeout=CLOSE_TIMEOUT,
@@ -901,7 +912,7 @@ class Session:
                 log_box.add_line(f"{traceback.format_exc()}")
             return default
         
-session = Session(SERVER_HOST, SERVER_PORT, SERVER_TOKEN)
+session = Session(SERVER_URL, SERVER_TOKEN)
 
 def require_connected(func):
     if not asyncio.iscoroutinefunction(func):
@@ -2090,7 +2101,7 @@ async def cmd_loop():
             elif cmd == '/status':
                 log_box.add_line(f"连接状态: {session.describe()}")
                 log_box.add_line(f"后台循环: {describe_background_loops()}")
-                log_box.add_line(f"服务器: ws://{SERVER_HOST}:{SERVER_PORT} 延迟: {int(gdata.delay * 1000)}ms")
+                log_box.add_line(f"服务器: {SERVER_URL} 延迟: {int(gdata.delay * 1000)}ms")
                 unfold_logbox()
 
             elif cmd.startswith('/echo '):
